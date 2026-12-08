@@ -122,7 +122,7 @@ class LinkGuardian(commands.Cog):
             log.exception("Failed to load trusted_domains.json: %s", exc)
             self.trusted_domains = []
 
-        hosts_files = ["hosts.txt", "tif.txt", "ultimate.txt"]
+        hosts_files = ["hosts.txt", "tif.txt", "ultimate.txt", "ips.txt"]
 
         # Blocked domains (hosts style file)
         for i in hosts_files:
