@@ -1,9 +1,9 @@
 import requests
 
 files = {
-    "hosts.txt": requests.get("https://github.com/StevenBlack/hosts/raw/refs/heads/master/hosts"),
-    "tif.txt": requests.get("https://github.com/hagezi/dns-blocklists/raw/refs/heads/main/hosts/tif.txt"),
-    "ultimate.txt": requests.get("https://github.com/hagezi/dns-blocklists/raw/refs/heads/main/hosts/ultimate.txt")
+    "hosts.txt": requests.get("https://raw.githubusercontent.com/StevenBlack/hosts/refs/heads/master/hosts"),
+    "tif.txt": requests.get("https://raw.githubusercontent.com/hagezi/dns-blocklists-legacy/refs/heads/main/hosts/tif.txt"),
+    "ultimate.txt": requests.get("https://raw.githubusercontent.com/hagezi/dns-blocklists-legacy/refs/heads/main/hosts/ultimate.txt")
 }
 
 for i, j in files.items():
