@@ -163,7 +163,7 @@ class LinkGuardian(commands.Cog):
 
     async def _rate_limited(self, guild: discord.Guild) -> bool:
         """
-        Check if the guild is currently over the global VT request limit.
+        Check if the guild is currently over the global VirusTotal request limit.
         The underlying algorithm is unchanged – a sliding window of
         ``TIME_WINDOW`` seconds that allows up to ``RATE_LIMIT`` calls.
         """
@@ -525,7 +525,7 @@ class LinkGuardian(commands.Cog):
         headers = {"x-apikey": api_key}
 
         # ----------------------------------------------------------------
-        #  Process each address – allowlist / denylist / VT lookup
+        #  Process each address – allowlist / denylist / VirusTotal lookup
         # ----------------------------------------------------------------
         for raw in addresses:
             await self._debug(guild, f"Checking address: {raw}")
@@ -553,25 +553,25 @@ class LinkGuardian(commands.Cog):
 
             # ----- Rate‑limit check -------------------------------------------------------
             if await self._rate_limited(guild):
-                log.warning("API rate limit exceeded for guild %s – skipping further VT checks.", guild.id)
+                log.warning("API rate limit exceeded for guild %s – skipping further VirusTotal checks.", guild.id)
                 return
 
-            # ----- Build the VT endpoint ---------------------------------------------------
+            # ----- Build the VirusTotal endpoint ---------------------------------------------------
             if _IP_REGEX.fullmatch(host):
                 vt_url = f"{VIRUS_TOTAL_API}/ip_addresses/{host}"
                 scan_type = "ip"
             else:
-                # VT expects a base64‑url‑safe representation without padding
+                # VirusTotal expects a base64‑url‑safe representation without padding
                 encoded = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
                 vt_url = f"{VIRUS_TOTAL_API}/urls/{encoded}"
                 scan_type = "url"
 
-            await self._debug(guild, f"VT request URL: {vt_url} (type={scan_type})")
+            await self._debug(guild, f"VirusTotal request URL: {vt_url} (type={scan_type})")
 
             # ----- Perform the request ----------------------------------------------------
             async with self._http.get(vt_url, headers=headers) as resp:
                 if resp.status != 200:
-                    log.error("VT request failed with status %s (url=%s)", resp.status, vt_url)
+                    log.error("VirusTotal request failed with status %s (url=%s)", resp.status, vt_url)
                     continue
 
                 data = await resp.json()
@@ -598,7 +598,7 @@ class LinkGuardian(commands.Cog):
 
                 await self._debug(
                     guild,
-                    f"VT results – Malicious={malicious}, Suspicious={suspicious}, "
+                    f"VirusTotal results – Malicious={malicious}, Suspicious={suspicious}, "
                     f"Scanners={total_scanners}, Threshold={cfg['threshold']}",
                 )
 
