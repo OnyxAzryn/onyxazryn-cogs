@@ -9,4 +9,11 @@ files = {
 
 for i, j in files.items():
     with open(i, mode="wb") as file:
-        file.write(j.content)
+        if i == "ips.txt":
+            for k in j.content.decode().splitlines():
+                k = k.strip()
+                if not k or k.startswith("#"):
+                    continue
+                file.write(f"0.0.0.0 {k}\n".encode())
+        else:
+            file.write(j.content)
