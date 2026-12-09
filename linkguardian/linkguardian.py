@@ -67,9 +67,12 @@ class LinkGuardian(commands.Cog):
         self._http: aiohttp.ClientSession = aiohttp.ClientSession()
 
         # domain -> True (blocked) / False (trusted); blocked wins on conflicts.
+        # Domains act as wildcards: an entry also covers every subdomain below it.
         trusted, blocked = self._load_trust_lists()
-        blocked = set(blocked)
-        self.seen_links: Dict[str, bool] = dict.fromkeys(trusted, False)
+        blocked = {entry.lower() for entry in blocked}
+        self.seen_links: Dict[str, bool] = dict.fromkeys(
+            (entry.lower() for entry in trusted), False
+        )
         self.seen_links.update(dict.fromkeys(blocked, True))
 
         log.info("Loaded %d trusted domains and %d blocked domains!", len(trusted), len(blocked))
@@ -154,6 +157,26 @@ class LinkGuardian(commands.Cog):
     def _extract_addresses(content: str) -> set[str]:
         """Pull URLs, IPv4 and IPv6 addresses from a message string (deduplicated)."""
         return set(_UNIFIED_REGEX.findall(content))
+
+    def _lookup_trust_list(self, host: str) -> Optional[Tuple[str, bool]]:
+        """
+        Look up ``host`` in the trust lists.
+
+        IPs are matched exactly.  Domains match as wildcards: an entry also
+        covers any subdomain beneath it, with the most specific entry winning.
+        Returns ``(matched_entry, is_blocked)`` or ``None`` when unknown.
+        """
+        if _IP_REGEX.fullmatch(host):
+            verdict = self.seen_links.get(host)
+            return (host, verdict) if verdict is not None else None
+
+        labels = host.lower().split(".")
+        for i in range(len(labels)):
+            entry = ".".join(labels[i:])
+            verdict = self.seen_links.get(entry)
+            if verdict is not None:
+                return entry, verdict
+        return None
 
     async def _log_to_modlog(
         self,
@@ -481,13 +504,14 @@ class LinkGuardian(commands.Cog):
             host = urllib.parse.urlparse(raw).hostname or raw
 
             # Allow/deny list hit – no API request needed.
-            known = self.seen_links.get(host)
+            known = self._lookup_trust_list(host)
             if known is not None:
-                if known:
-                    log.info("%s is known to be bad, blocking...", host)
+                matched_entry, is_blocked = known
+                if is_blocked:
+                    log.info("%s matches denylisted %s, blocking...", host, matched_entry)
                     await self.handle_bad_link(guild, message, 1, 0, 1, host, ["Denylist"], [])
                 else:
-                    log.info("%s is known to be good, allowing...", host)
+                    log.info("%s matches allowlisted %s, allowing...", host, matched_entry)
                 continue
 
             if await self._rate_limited(guild):
