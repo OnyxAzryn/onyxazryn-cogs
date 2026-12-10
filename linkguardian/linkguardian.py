@@ -879,8 +879,11 @@ class LinkGuardian(commands.Cog):
             vt_url = f"{VIRUS_TOTAL_API}/ip_addresses/{host}"
         else:
             scan_type = "url"
-            # VirusTotal expects a base64-url-safe representation without padding.
-            encoded = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+            # VirusTotal normalises URLs by dropping the fragment before computing
+            # the object ID, so encode the fragment-less URL or the lookup 404s.
+            # The API also expects a base64-url-safe representation without padding.
+            clean = urllib.parse.urldefrag(raw)[0]
+            encoded = base64.urlsafe_b64encode(clean.encode()).decode().rstrip("=")
             vt_url = f"{VIRUS_TOTAL_API}/urls/{encoded}"
 
         await self._debug(guild, f"VirusTotal request URL: {vt_url} (type={scan_type})")
