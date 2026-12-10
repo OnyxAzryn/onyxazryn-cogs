@@ -9,7 +9,7 @@ import time
 import urllib.parse
 from collections import defaultdict, deque
 from datetime import UTC, datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 import aiohttp
 import discord
@@ -26,12 +26,11 @@ from .constants import (
     MAX_EXPANSION_HOPS,
     RATE_LIMIT,
     REDIRECT_STATUSES,
-    SHORTENER_DOMAINS,
     TIME_WINDOW,
     URL_REGEX,
     VIRUS_TOTAL_API,
 )
-from .utils import read_hosts_file_domains
+from .utils import read_domain_list_file, read_hosts_file_domains
 
 log = logging.getLogger("red.OnyxAzryn-Cogs.LinkGuardian")
 log.setLevel(logging.DEBUG)  # Debug entries are emitted; admins can toggle via config.
@@ -87,6 +86,10 @@ class LinkGuardian(commands.Cog):
         self.seen_links.update(dict.fromkeys(blocked, True))
 
         log.info("Loaded %d trusted domains and %d blocked domains!", len(trusted), len(blocked))
+
+        self._shortener_domains: FrozenSet[str] = self._load_shortener_domains()
+        log.info("Loaded %d URL shortener domains!", len(self._shortener_domains))
+
         log.info("LinkGuardian Cog has loaded.")
 
     def _load_trust_lists(self) -> Tuple[List[str], List[str]]:
@@ -109,6 +112,19 @@ class LinkGuardian(commands.Cog):
                 log.exception("Failed to load blocklist %s", name)
 
         return trusted, blocked
+
+    def _load_shortener_domains(self) -> FrozenSet[str]:
+        """Load the bundled file containing known URL shortener domains."""
+        bundled_path = data_manager.bundled_data_path(self)
+
+        try:
+            with open(bundled_path / "url_shorteners.txt", encoding="utf-8") as f:
+                domains = read_domain_list_file(f)
+        except Exception:
+            log.exception("Failed to load url_shorteners.txt")
+            domains = []
+
+        return frozenset(domain.lower() for domain in domains)
 
     async def cog_unload(self) -> None:
         """Close the aiohttp session when the cog is unloaded."""
@@ -169,11 +185,13 @@ class LinkGuardian(commands.Cog):
         """Pull URLs, IPv4 and IPv6 addresses from a message string (deduplicated)."""
         return set(_UNIFIED_REGEX.findall(content))
 
-    @staticmethod
-    def _is_shortener(host: str) -> bool:
+    def _is_shortener(self, host: str) -> bool:
         """Return ``True`` when ``host`` is a known link-shortening domain."""
-        host = host.lower()
-        return any(host == domain or host.endswith(f".{domain}") for domain in SHORTENER_DOMAINS)
+        labels = host.lower().split(".")
+        for i in range(len(labels)):
+            if ".".join(labels[i:]) in self._shortener_domains:
+                return True
+        return False
 
     async def _expand_url(self, url: str) -> str:
         """

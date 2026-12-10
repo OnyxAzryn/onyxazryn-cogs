@@ -46,3 +46,36 @@ def read_hosts_file_domains(f) -> List[str]:
         domains.extend(host_names)
 
     return domains
+
+
+def read_domain_list_file(f) -> List[str]:
+    """
+    Read a plain-text file that contains one domain per line.
+
+    Parameters
+    ----------
+    f
+        A domain list file
+
+    Returns
+    -------
+    List[str]
+        All domains found, preserving order of appearance.
+    """
+    domains: List[str] = []
+
+    # Read the file line‑by‑line
+    for raw_line in f.readlines():
+        line = raw_line.strip()
+        # Skip blank lines and full‑line comments (lines that start with "#")
+        if not line or line.startswith("#"):
+            continue
+
+        # Strip inline comments – everything after the first "#"
+        if "#" in line:
+            line = line.split("#", 1)[0].strip()
+
+        if line:
+            domains.append(line)
+
+    return domains
