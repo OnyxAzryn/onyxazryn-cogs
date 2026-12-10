@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -15,10 +16,17 @@ import discord
 from redbot.core import Config, checks, commands, data_manager, modlog
 
 from .constants import (
+    BROWSER_UA,
     EXCLUDED_ANALYZERS,
+    EXPANSION_TIMEOUT,
+    EXPANSION_TTL,
+    IDENTIFIER,
     IPV4_REGEX,
     IPV6_REGEX,
+    MAX_EXPANSION_HOPS,
     RATE_LIMIT,
+    REDIRECT_STATUSES,
+    SHORTENER_DOMAINS,
     TIME_WINDOW,
     URL_REGEX,
     VIRUS_TOTAL_API,
@@ -47,7 +55,7 @@ class LinkGuardian(commands.Cog):
         self.bot = bot
 
         self.config: Config = Config.get_conf(
-            self, identifier=923480957876572539, force_registration=True
+            self, identifier=IDENTIFIER, force_registration=True
         )
         self.config.register_guild(
             enabled=False,
@@ -56,15 +64,18 @@ class LinkGuardian(commands.Cog):
             punishment_action="Warn",
             punishment_role=None,
             punishment_channel=None,
-            threshold=5,
+            threshold=1,
             debug=False,
             dmuser=True,
             modlog_channel=None,
+            expand_links=True,
         )
 
         # Runtime state
         self._rate_tracker: defaultdict[int, deque[float]] = defaultdict(deque)
         self._http: aiohttp.ClientSession = aiohttp.ClientSession()
+        # shortened URL -> (final URL, expiry)
+        self._expansion_cache: Dict[str, Tuple[str, float]] = {}
 
         # domain -> True (blocked) / False (trusted); blocked wins on conflicts.
         # Domains act as wildcards: an entry also covers every subdomain below it.
@@ -157,6 +168,46 @@ class LinkGuardian(commands.Cog):
     def _extract_addresses(content: str) -> set[str]:
         """Pull URLs, IPv4 and IPv6 addresses from a message string (deduplicated)."""
         return set(_UNIFIED_REGEX.findall(content))
+
+    @staticmethod
+    def _is_shortener(host: str) -> bool:
+        """Return ``True`` when ``host`` is a known link-shortening domain."""
+        host = host.lower()
+        return any(host == domain or host.endswith(f".{domain}") for domain in SHORTENER_DOMAINS)
+
+    async def _expand_url(self, url: str) -> str:
+        """
+        Follow redirects manually and return the final URL.
+
+        Returns ``url`` itself when expansion fails at any point, so callers
+        can still check the original address.  Results are cached per shortener.
+        """
+        cached = self._expansion_cache.get(url)
+        if cached is not None and cached[1] > time.monotonic():
+            return cached[0]
+
+        current = url
+        for _ in range(MAX_EXPANSION_HOPS):
+            try:
+                async with self._http.get(
+                    current,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=EXPANSION_TIMEOUT),
+                    headers={"User-Agent": BROWSER_UA},
+                ) as resp:
+                    location = resp.headers.get("Location")
+                    if resp.status not in REDIRECT_STATUSES or not location:
+                        break
+                    # ``urljoin`` also resolves relative ``Location`` values.
+                    candidate = urllib.parse.urljoin(current, location)
+                    if urllib.parse.urlparse(candidate).scheme not in {"http", "https"}:
+                        break
+                    current = candidate
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                break
+
+        self._expansion_cache[url] = (current, time.monotonic() + EXPANSION_TTL)
+        return current
 
     def _lookup_trust_list(self, host: str) -> Optional[Tuple[str, bool]]:
         """
@@ -271,6 +322,16 @@ class LinkGuardian(commands.Cog):
         dmuser = await self._toggle_flag(ctx.guild, "dmuser")
         await ctx.send(
             f"LinkGuardian {'will' if dmuser else 'will not'} send a DM to the user when triggered."
+        )
+
+    @linkguardian_setgroup.command(name="expand")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def linkguardian_expand(self, ctx: commands.Context) -> None:
+        """Enable/Disable expanding shortened links before checking them."""
+        expand = await self._toggle_flag(ctx.guild, "expand_links")
+        await ctx.send(
+            f"LinkGuardian {'will' if expand else 'will not'} expand shortened links "
+            "before checking them."
         )
 
     @linkguardian_setgroup.command(name="exclude")
@@ -406,6 +467,11 @@ class LinkGuardian(commands.Cog):
         embed.add_field(
             name="DM User", value=self._status_text(cfg["dmuser"]), inline=False
         )
+        embed.add_field(
+            name="Expand short links",
+            value=self._status_text(cfg["expand_links"]),
+            inline=False,
+        )
 
         excluded_names = ", ".join(
             role.name
@@ -460,7 +526,8 @@ class LinkGuardian(commands.Cog):
         self, url: str, headers: Dict[str, str]
     ) -> Optional[JSONDict]:
         """Fetch the VirusTotal ``attributes`` object for a URL/IP; ``None`` on failure."""
-        async with self._http.get(url, headers=headers) as resp:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with self._http.get(url, headers=headers, timeout=timeout) as resp:
             if resp.status != 200:
                 log.error("VirusTotal request failed with status %s (url=%s)", resp.status, url)
                 return None
@@ -500,69 +567,103 @@ class LinkGuardian(commands.Cog):
 
         headers = {"x-apikey": api_key}
         for raw in addresses:
-            await self._debug(guild, f"Checking address: {raw}")
             host = urllib.parse.urlparse(raw).hostname or raw
 
-            # Allow/deny list hit – no API request needed.
-            known = self._lookup_trust_list(host)
-            if known is not None:
-                matched_entry, is_blocked = known
-                if is_blocked:
-                    log.info("%s matches denylisted %s, blocking...", host, matched_entry)
+            # Shorteners must be unpacked before checking.  A denylisted
+            # shortener still blocks without fetching, but a trusted shortener
+            # must not vouch for whatever destination it redirects to.
+            if self._is_shortener(host):
+                known = self._lookup_trust_list(host)
+                if known is not None and known[1]:
+                    log.info("%s matches denylisted %s, blocking...", host, known[0])
                     await self.handle_bad_link(guild, message, 1, 0, 1, host, ["Denylist"], [])
-                else:
-                    log.info("%s matches allowlisted %s, allowing...", host, matched_entry)
-                continue
+                    continue
+                if cfg["expand_links"]:
+                    expanded = await self._expand_url(raw)
+                    await self._debug(guild, f"Expanded {raw} -> {expanded}")
+                    raw = expanded
 
-            if await self._rate_limited(guild):
-                log.warning(
-                    "API rate limit exceeded for guild %s – skipping further VirusTotal checks.",
-                    guild.id,
-                )
+            if not await self._check_address(guild, message, raw, headers, cfg):
                 return
 
-            if _IP_REGEX.fullmatch(host):
-                scan_type = "ip"
-                vt_url = f"{VIRUS_TOTAL_API}/ip_addresses/{host}"
+    async def _check_address(
+        self,
+        guild: discord.Guild,
+        message: discord.Message,
+        raw: str,
+        headers: Dict[str, str],
+        cfg: JSONDict,
+    ) -> bool:
+        """
+        Run trust-list and VirusTotal checks for a single URL or IP.
+
+        Returns ``False`` when the guild's VirusTotal request budget is
+        exhausted and no further addresses should be checked.
+        """
+        await self._debug(guild, f"Checking address: {raw}")
+        host = urllib.parse.urlparse(raw).hostname or raw
+
+        # Allow/deny list hit – no API request needed.
+        known = self._lookup_trust_list(host)
+        if known is not None:
+            matched_entry, is_blocked = known
+            if is_blocked:
+                log.info("%s matches denylisted %s, blocking...", host, matched_entry)
+                await self.handle_bad_link(guild, message, 1, 0, 1, host, ["Denylist"], [])
             else:
-                scan_type = "url"
-                # VirusTotal expects a base64-url-safe representation without padding.
-                encoded = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
-                vt_url = f"{VIRUS_TOTAL_API}/urls/{encoded}"
+                log.info("%s matches allowlisted %s, allowing...", host, matched_entry)
+            return True
 
-            await self._debug(guild, f"VirusTotal request URL: {vt_url} (type={scan_type})")
-            attributes = await self._get_vt_attributes(vt_url, headers)
-            if attributes is None:
-                continue
-
-            malicious_engines, suspicious_engines, total_scanners = self._categorize_engines(
-                attributes
+        if await self._rate_limited(guild):
+            log.warning(
+                "API rate limit exceeded for guild %s – skipping further VirusTotal checks.",
+                guild.id,
             )
-            malicious, suspicious = len(malicious_engines), len(suspicious_engines)
-            await self._debug(
+            return False
+
+        if _IP_REGEX.fullmatch(host):
+            scan_type = "ip"
+            vt_url = f"{VIRUS_TOTAL_API}/ip_addresses/{host}"
+        else:
+            scan_type = "url"
+            # VirusTotal expects a base64-url-safe representation without padding.
+            encoded = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+            vt_url = f"{VIRUS_TOTAL_API}/urls/{encoded}"
+
+        await self._debug(guild, f"VirusTotal request URL: {vt_url} (type={scan_type})")
+        attributes = await self._get_vt_attributes(vt_url, headers)
+        if attributes is None:
+            return True
+
+        malicious_engines, suspicious_engines, total_scanners = self._categorize_engines(
+            attributes
+        )
+        malicious, suspicious = len(malicious_engines), len(suspicious_engines)
+        await self._debug(
+            guild,
+            f"VirusTotal results – Malicious={malicious}, Suspicious={suspicious}, "
+            f"Scanners={total_scanners}, Threshold={cfg['threshold']}",
+        )
+
+        is_bad = malicious >= 1 or suspicious >= cfg["threshold"]
+        if is_bad:
+            log.info("%s is malicious, blocking...", host)
+            link_display = raw if scan_type == "ip" else attributes.get("url", raw)
+            await self.handle_bad_link(
                 guild,
-                f"VirusTotal results – Malicious={malicious}, Suspicious={suspicious}, "
-                f"Scanners={total_scanners}, Threshold={cfg['threshold']}",
+                message,
+                malicious,
+                suspicious,
+                total_scanners,
+                link_display,
+                malicious_engines,
+                suspicious_engines,
             )
+        else:
+            log.info("%s passed all checks, allowing...", host)
 
-            is_bad = malicious >= 1 or suspicious >= cfg["threshold"]
-            if is_bad:
-                log.info("%s is malicious, blocking...", host)
-                link_display = raw if scan_type == "ip" else attributes.get("url", raw)
-                await self.handle_bad_link(
-                    guild,
-                    message,
-                    malicious,
-                    suspicious,
-                    total_scanners,
-                    link_display,
-                    malicious_engines,
-                    suspicious_engines,
-                )
-            else:
-                log.info("%s passed all checks, allowing...", host)
-
-            self.seen_links[host] = is_bad
+        self.seen_links[host] = is_bad
+        return True
 
     # ----------------------------------------------------------------
     #  Embed title/description for the scan outcome
