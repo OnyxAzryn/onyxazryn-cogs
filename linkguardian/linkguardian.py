@@ -77,9 +77,10 @@ class LinkGuardian(commands.Cog):
             tls_checks=True,
             track_links=True,
             # host -> {"count": int, "last_seen": unix ts, "flagged": bool}.
-            # Registered as ``None`` (a value), not ``{}``: an empty-dict
-            # default would make Config treat it as a dynamic group, which
-            # has no ``apply()``.
+            # Registered as ``None`` (a value), not ``{}``: any dict default
+            # makes Config treat the name as a Group, which conflicts with
+            # storing the whole stats dict under it.  Mutations are guarded
+            # with ``get_lock()`` since Config has no atomic apply.
             link_hits=None,
         )
 
@@ -206,9 +207,9 @@ class LinkGuardian(commands.Cog):
     async def _record_links(self, guild: discord.Guild, addresses: set[str]) -> None:
         """Increment per-guild hit counters for every host found in a message."""
         now = int(time.time())
-
-        def updater(stats: Optional[JSONDict]) -> JSONDict:
-            stats = dict(stats) if stats else {}
+        value = self.config.guild(guild).link_hits
+        async with value.get_lock():
+            stats: JSONDict = await value() or {}
             for raw in addresses:
                 host = self._host_of(raw)
                 entry = stats.get(host)
@@ -224,21 +225,17 @@ class LinkGuardian(commands.Cog):
                     reverse=True,
                 )
                 stats = dict(ranked[:MAX_TRACKED_LINKS])
-            return stats
-
-        await self.config.guild(guild).link_hits.apply(updater)
+            await value.set(stats)
 
     async def _mark_flagged(self, guild: discord.Guild, link: str) -> None:
         """Remember that ``link`` tripped a bad-link verdict at least once in this guild."""
         host = self._host_of(link)
-
-        def updater(stats: Optional[JSONDict]) -> JSONDict:
-            stats = dict(stats) if stats else {}
+        value = self.config.guild(guild).link_hits
+        async with value.get_lock():
+            stats: JSONDict = await value() or {}
             entry = stats.setdefault(host, {"count": 0, "last_seen": int(time.time())})
             entry["flagged"] = True
-            return stats
-
-        await self.config.guild(guild).link_hits.apply(updater)
+            await value.set(stats)
 
     def _is_shortener(self, host: str) -> bool:
         """Return ``True`` when ``host`` is a known link-shortening domain."""
