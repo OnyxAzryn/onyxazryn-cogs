@@ -1385,4 +1385,9 @@ class LinkGuardian(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
+        # Discord also fires MESSAGE_UPDATE for non-content changes (embed/preview
+        # generation, flag transitions, ...); re-scanning those would check the same
+        # links twice, so only act when the text that is scanned actually changed.
+        if before.content == after.content:
+            return
         await self.check_links(after)
