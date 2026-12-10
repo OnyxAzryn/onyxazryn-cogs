@@ -80,7 +80,7 @@ class LinkGuardian(commands.Cog):
             # Registered as ``None`` (a value), not ``{}``: an empty-dict
             # default would make Config treat it as a dynamic group, which
             # has no ``apply()``.
-            link_stats=None,
+            link_hits=None,
         )
 
         # Runtime state
@@ -226,7 +226,7 @@ class LinkGuardian(commands.Cog):
                 stats = dict(ranked[:MAX_TRACKED_LINKS])
             return stats
 
-        await self.config.guild(guild).link_stats.apply(updater)
+        await self.config.guild(guild).link_hits.apply(updater)
 
     async def _mark_flagged(self, guild: discord.Guild, link: str) -> None:
         """Remember that ``link`` tripped a bad-link verdict at least once in this guild."""
@@ -238,7 +238,7 @@ class LinkGuardian(commands.Cog):
             entry["flagged"] = True
             return stats
 
-        await self.config.guild(guild).link_stats.apply(updater)
+        await self.config.guild(guild).link_hits.apply(updater)
 
     def _is_shortener(self, host: str) -> bool:
         """Return ``True`` when ``host`` is a known link-shortening domain."""
@@ -386,7 +386,7 @@ class LinkGuardian(commands.Cog):
         tracking is on.  ``limit`` is between 1 and 25.
         """
         limit = max(1, min(limit, 25))
-        stats = await self.config.guild(ctx.guild).link_stats() or {}
+        stats = await self.config.guild(ctx.guild).link_hits() or {}
         if not stats:
             await ctx.send("No links have been tracked yet.")
             return
@@ -419,7 +419,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_top_clear(self, ctx: commands.Context) -> None:
         """Clear all tracked link statistics for this server."""
-        await self.config.guild(ctx.guild).link_stats.clear()
+        await self.config.guild(ctx.guild).link_hits.clear()
         await ctx.send("LinkGuardian link statistics have been cleared.")
 
     @linkguardian.group(name="set")
@@ -627,7 +627,7 @@ class LinkGuardian(commands.Cog):
             inline=False,
         )
         embed.add_field(
-            name="Tracked hosts", value=str(len(cfg["link_stats"] or {})), inline=False
+            name="Tracked hosts", value=str(len(cfg["link_hits"] or {})), inline=False
         )
 
         excluded_names = ", ".join(
