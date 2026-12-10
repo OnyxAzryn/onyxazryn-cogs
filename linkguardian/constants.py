@@ -22,3 +22,6 @@ TLS_CHECK_TIMEOUT = 5  # Seconds allowed for a TLS handshake during certificate 
 X509_V_ERR_CERT_NOT_YET_VALID = 9
 X509_V_ERR_CERT_HAS_EXPIRED = 10
 X509_V_ERR_HOSTNAME_MISMATCH = 62
+# Maximum number of distinct hosts tracked per guild for the ``top`` command.
+# When exceeded, the least-hit entries are dropped.
+MAX_TRACKED_LINKS = 500

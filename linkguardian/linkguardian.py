@@ -25,6 +25,7 @@ from .constants import (
     IPV4_REGEX,
     IPV6_REGEX,
     MAX_EXPANSION_HOPS,
+    MAX_TRACKED_LINKS,
     RATE_LIMIT,
     REDIRECT_STATUSES,
     TIME_WINDOW,
@@ -74,6 +75,9 @@ class LinkGuardian(commands.Cog):
             modlog_channel=None,
             expand_links=True,
             tls_checks=True,
+            track_links=True,
+            # host -> {"count": int, "last_seen": unix ts, "flagged": bool}
+            link_stats={},
         )
 
         # Runtime state
@@ -190,6 +194,46 @@ class LinkGuardian(commands.Cog):
     def _extract_addresses(content: str) -> set[str]:
         """Pull URLs, IPv4 and IPv6 addresses from a message string (deduplicated)."""
         return set(_UNIFIED_REGEX.findall(content))
+
+    @staticmethod
+    def _host_of(address: str) -> str:
+        """Normalise a URL/IP string down to the lowercased host used as stats key."""
+        return (urllib.parse.urlparse(address).hostname or address).lower()
+
+    async def _record_links(self, guild: discord.Guild, addresses: set[str]) -> None:
+        """Increment per-guild hit counters for every host found in a message."""
+        now = int(time.time())
+
+        def updater(stats: JSONDict) -> JSONDict:
+            for raw in addresses:
+                host = self._host_of(raw)
+                entry = stats.get(host)
+                if isinstance(entry, dict):
+                    entry["count"] = entry.get("count", 0) + 1
+                    entry["last_seen"] = now
+                else:
+                    stats[host] = {"count": 1, "last_seen": now}
+            if len(stats) > MAX_TRACKED_LINKS:
+                ranked = sorted(
+                    stats.items(),
+                    key=lambda kv: (kv[1].get("count", 0), kv[1].get("last_seen", 0)),
+                    reverse=True,
+                )
+                stats = dict(ranked[:MAX_TRACKED_LINKS])
+            return stats
+
+        await self.config.guild(guild).link_stats.apply(updater)
+
+    async def _mark_flagged(self, guild: discord.Guild, link: str) -> None:
+        """Remember that ``link`` tripped a bad-link verdict at least once in this guild."""
+        host = self._host_of(link)
+
+        def updater(stats: JSONDict) -> JSONDict:
+            entry = stats.setdefault(host, {"count": 0, "last_seen": int(time.time())})
+            entry["flagged"] = True
+            return stats
+
+        await self.config.guild(guild).link_stats.apply(updater)
 
     def _is_shortener(self, host: str) -> bool:
         """Return ``True`` when ``host`` is a known link-shortening domain."""
@@ -327,6 +371,52 @@ class LinkGuardian(commands.Cog):
         """Show the current status of LinkGuardian settings."""
         await ctx.send(embed=await self._get_status_embed(ctx.guild))
 
+    @linkguardian.group(name="top", invoke_without_command=True)
+    @checks.admin_or_permissions(manage_guild=True)
+    async def linkguardian_top(self, ctx: commands.Context, limit: int = 10) -> None:
+        """
+        Show the most frequently posted links in this server.
+
+        Counts every host LinkGuardian has seen while enabled and link
+        tracking is on.  ``limit`` is between 1 and 25.
+        """
+        limit = max(1, min(limit, 25))
+        stats = await self.config.guild(ctx.guild).link_stats()
+        if not stats:
+            await ctx.send("No links have been tracked yet.")
+            return
+
+        ranked = sorted(
+            stats.items(),
+            key=lambda kv: (kv[1].get("count", 0), kv[1].get("last_seen", 0)),
+            reverse=True,
+        )[:limit]
+
+        lines = []
+        for idx, (host, entry) in enumerate(ranked, start=1):
+            count = entry.get("count", 0)
+            hits = f"{count} hit" if count == 1 else f"{count} hits"
+            last_seen = entry.get("last_seen")
+            recent = f" · last seen <t:{int(last_seen)}:R>" if last_seen else ""
+            flagged = " · ⚠️ flagged" if entry.get("flagged") else ""
+            lines.append(f"**{idx}.** `{host}` — {hits}{recent}{flagged}")
+
+        total_hits = sum(entry.get("count", 0) for entry in stats.values())
+        embed = discord.Embed(
+            title=f"Top {len(ranked)} link hits",
+            description="\n".join(lines),
+            color=discord.Color.blue(),
+        )
+        embed.set_footer(text=f"{len(stats)} hosts tracked · {total_hits} total hits")
+        await ctx.send(embed=embed)
+
+    @linkguardian_top.command(name="clear")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def linkguardian_top_clear(self, ctx: commands.Context) -> None:
+        """Clear all tracked link statistics for this server."""
+        await self.config.guild(ctx.guild).link_stats.clear()
+        await ctx.send("LinkGuardian link statistics have been cleared.")
+
     @linkguardian.group(name="set")
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_setgroup(self, ctx: commands.Context) -> None:
@@ -371,6 +461,16 @@ class LinkGuardian(commands.Cog):
         await ctx.send(
             f"LinkGuardian {'will' if tls_checks else 'will not'} validate TLS certificates "
             "(trusted chain, hostname match, expiry) when checking HTTPS links."
+        )
+
+    @linkguardian_setgroup.command(name="tracking")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def linkguardian_tracking(self, ctx: commands.Context) -> None:
+        """Enable/Disable tracking link hits per server for the ``top`` command."""
+        track = await self._toggle_flag(ctx.guild, "track_links")
+        await ctx.send(
+            "LinkGuardian "
+            f"{'will' if track else 'will not'} track link hits for `[p]linkguardian top`."
         )
 
     @linkguardian_setgroup.command(name="exclude")
@@ -515,6 +615,14 @@ class LinkGuardian(commands.Cog):
             name="TLS certificate checks",
             value=self._status_text(cfg["tls_checks"]),
             inline=False,
+        )
+        embed.add_field(
+            name="Track link hits",
+            value=self._status_text(cfg["track_links"]),
+            inline=False,
+        )
+        embed.add_field(
+            name="Tracked hosts", value=str(len(cfg["link_stats"])), inline=False
         )
 
         excluded_names = ", ".join(
@@ -669,6 +777,9 @@ class LinkGuardian(commands.Cog):
         if not addresses:
             return
         await self._debug(guild, f"Addresses found: {addresses}")
+
+        if cfg["track_links"]:
+            await self._record_links(guild, addresses)
 
         headers = {"x-apikey": api_key}
         for raw in addresses:
@@ -829,6 +940,7 @@ class LinkGuardian(commands.Cog):
         """Create the report embed, apply punishment and notify the user/reports channel."""
         member = message.author
         cfg = await self.config.guild(guild).all()
+        await self._mark_flagged(guild, link)
 
         title, description = await self.determine_mal_sus(
             num_malicious, num_suspicious, total_scanners
