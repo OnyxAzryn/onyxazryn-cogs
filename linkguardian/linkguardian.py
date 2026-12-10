@@ -145,13 +145,19 @@ class LinkGuardian(commands.Cog):
 
     async def cog_load(self) -> None:
         """Re-encode any legacy dict-form link stats as the JSON-string form."""
+        migrated = 0
         for guild_id, data in (await self.config.all_guilds()).items():
             legacy = data.get("link_hits")
             if isinstance(legacy, dict):
                 await self.config.guild_from_id(guild_id).link_hits.set(json.dumps(legacy))
+                migrated += 1
+                log.debug("Migrated legacy link_hits payload for guild %s", guild_id)
+        if migrated:
+            log.info("Migrated legacy link_hits data for %d guilds.", migrated)
 
     async def cog_unload(self) -> None:
         """Close the aiohttp session when the cog is unloaded."""
+        log.info("LinkGuardian Cog is unloading – closing HTTP session.")
         await self._http.close()
 
     # ----------------------------------------------------------------
@@ -248,7 +254,13 @@ class LinkGuardian(commands.Cog):
                     reverse=True,
                 )
                 stats = dict(ranked[:MAX_TRACKED_LINKS])
+                log.debug(
+                    "Trimmed link stats for guild %s to %d hosts.", guild.id, MAX_TRACKED_LINKS
+                )
             await value.set(json.dumps(stats))
+        log.debug(
+            "Recorded link hits for hosts %s in guild %s", sorted(map(self._host_of, addresses)), guild.id
+        )
 
     async def _mark_flagged(self, guild: discord.Guild, link: str) -> None:
         """Remember that ``link`` tripped a bad-link verdict at least once in this guild."""
@@ -259,6 +271,7 @@ class LinkGuardian(commands.Cog):
             entry = stats.setdefault(host, {"count": 0, "last_seen": int(time.time())})
             entry["flagged"] = True
             await value.set(json.dumps(stats))
+        log.debug("Marked host %s as flagged in stats for guild %s", host, guild.id)
 
     def _is_shortener(self, host: str) -> bool:
         """Return ``True`` when ``host`` is a known link-shortening domain."""
@@ -277,10 +290,12 @@ class LinkGuardian(commands.Cog):
         """
         cached = self._expansion_cache.get(url)
         if cached is not None and cached[1] > time.monotonic():
+            log.debug("Expansion cache hit: %s -> %s", url, cached[0])
             return cached[0]
 
         current = url
-        for _ in range(MAX_EXPANSION_HOPS):
+        for hop in range(1, MAX_EXPANSION_HOPS + 1):
+            started = time.monotonic()
             try:
                 async with self._http.get(
                     current,
@@ -289,17 +304,50 @@ class LinkGuardian(commands.Cog):
                     headers={"User-Agent": BROWSER_UA},
                 ) as resp:
                     location = resp.headers.get("Location")
+                    log.debug(
+                        "Expansion request: GET %s -> %s %s (%.2fs, hop %d/%d)%s",
+                        current,
+                        resp.status,
+                        resp.reason or "",
+                        time.monotonic() - started,
+                        hop,
+                        MAX_EXPANSION_HOPS,
+                        f", Location: {location}" if location else "",
+                    )
                     if resp.status not in REDIRECT_STATUSES or not location:
                         break
                     # ``urljoin`` also resolves relative ``Location`` values.
                     candidate = urllib.parse.urljoin(current, location)
                     if urllib.parse.urlparse(candidate).scheme not in {"http", "https"}:
+                        log.debug(
+                            "Expansion stopped at %s: redirect target %s is not http(s).",
+                            current,
+                            candidate,
+                        )
                         break
                     current = candidate
-            except (aiohttp.ClientError, asyncio.TimeoutError):
+            except asyncio.TimeoutError:
+                log.debug(
+                    "Expansion request timed out after %ss for %s (hop %d/%d).",
+                    EXPANSION_TIMEOUT,
+                    current,
+                    hop,
+                    MAX_EXPANSION_HOPS,
+                )
+                break
+            except aiohttp.ClientError as exc:
+                log.debug(
+                    "Expansion request failed for %s (hop %d/%d): %s: %s",
+                    current,
+                    hop,
+                    MAX_EXPANSION_HOPS,
+                    type(exc).__name__,
+                    exc,
+                )
                 break
 
         self._expansion_cache[url] = (current, time.monotonic() + EXPANSION_TTL)
+        log.debug("Expansion resolved %s -> %s", url, current)
         return current
 
     def _lookup_trust_list(self, host: str) -> Optional[Tuple[str, bool]]:
@@ -348,6 +396,7 @@ class LinkGuardian(commands.Cog):
 
         channel = guild.get_channel(await self.config.guild(guild).modlog_channel())
         if not channel:
+            log.debug("No modlog channel configured for guild %s.", guild.id)
             return
         embed = discord.Embed(
             title="User Moderation",
@@ -358,6 +407,7 @@ class LinkGuardian(commands.Cog):
         embed.set_footer(text=f"Guild: {guild.name}")
         try:
             await channel.send(embed=embed)
+            log.debug("Sent modlog embed to channel %s in guild %s", channel.id, guild.id)
         except discord.Forbidden:
             log.warning("Missing permissions to send to configured modlog channel %s", channel.id)
         except discord.HTTPException:
@@ -389,6 +439,7 @@ class LinkGuardian(commands.Cog):
         """Reset LinkGuardian settings to default."""
         await self.config.guild(ctx.guild).clear()
         await ctx.send("LinkGuardian settings have been reset to default.")
+        log.info("LinkGuardian settings reset to default by %s in guild %s", ctx.author, ctx.guild.id)
 
     @linkguardian.command(name="status")
     @checks.admin_or_permissions(manage_guild=True)
@@ -441,6 +492,9 @@ class LinkGuardian(commands.Cog):
         """Clear all tracked link statistics for this server."""
         await self.config.guild(ctx.guild).link_hits.clear()
         await ctx.send("LinkGuardian link statistics have been cleared.")
+        log.info(
+            "LinkGuardian link statistics cleared by %s in guild %s", ctx.author, ctx.guild.id
+        )
 
     @linkguardian.group(name="set")
     @checks.admin_or_permissions(manage_guild=True)
@@ -453,6 +507,9 @@ class LinkGuardian(commands.Cog):
         """Toggle debugging logs."""
         state = "enabled" if await self._toggle_flag(ctx.guild, "debug") else "disabled"
         await ctx.send(f"LinkGuardian debug logging is now {state}.")
+        log.info(
+            "LinkGuardian debug logging %s by %s in guild %s", state, ctx.author, ctx.guild.id
+        )
 
     @linkguardian_setgroup.command(name="dmuser")
     @checks.admin_or_permissions(manage_guild=True)
@@ -461,6 +518,12 @@ class LinkGuardian(commands.Cog):
         dmuser = await self._toggle_flag(ctx.guild, "dmuser")
         await ctx.send(
             f"LinkGuardian {'will' if dmuser else 'will not'} send a DM to the user when triggered."
+        )
+        log.info(
+            "LinkGuardian DM notifications %s by %s in guild %s",
+            "enabled" if dmuser else "disabled",
+            ctx.author,
+            ctx.guild.id,
         )
 
     @linkguardian_setgroup.command(name="expand")
@@ -471,6 +534,12 @@ class LinkGuardian(commands.Cog):
         await ctx.send(
             f"LinkGuardian {'will' if expand else 'will not'} expand shortened links "
             "before checking them."
+        )
+        log.info(
+            "LinkGuardian link expansion %s by %s in guild %s",
+            "enabled" if expand else "disabled",
+            ctx.author,
+            ctx.guild.id,
         )
 
     @linkguardian_setgroup.command(name="tls")
@@ -487,6 +556,12 @@ class LinkGuardian(commands.Cog):
             f"LinkGuardian {'will' if tls_checks else 'will not'} validate TLS certificates "
             "(trusted chain, hostname match, expiry) when checking HTTPS links."
         )
+        log.info(
+            "LinkGuardian TLS checks %s by %s in guild %s",
+            "enabled" if tls_checks else "disabled",
+            ctx.author,
+            ctx.guild.id,
+        )
 
     @linkguardian_setgroup.command(name="tracking")
     @checks.admin_or_permissions(manage_guild=True)
@@ -496,6 +571,12 @@ class LinkGuardian(commands.Cog):
         await ctx.send(
             "LinkGuardian "
             f"{'will' if track else 'will not'} track link hits for `[p]linkguardian top`."
+        )
+        log.info(
+            "LinkGuardian link tracking %s by %s in guild %s",
+            "enabled" if track else "disabled",
+            ctx.author,
+            ctx.guild.id,
         )
 
     @linkguardian_setgroup.command(name="exclude")
@@ -512,6 +593,12 @@ class LinkGuardian(commands.Cog):
 
         role_list = "\n".join(f"- {ctx.guild.get_role(r).name}" for r in excluded) or "None"
         await ctx.send(f"The following roles have been excluded from LinkGuardian:\n{role_list}")
+        log.info(
+            "LinkGuardian excluded roles updated by %s in guild %s: %s",
+            ctx.author,
+            ctx.guild.id,
+            excluded or "none",
+        )
 
     @linkguardian_setgroup.command(name="modlog")
     @checks.admin_or_permissions(manage_guild=True)
@@ -519,6 +606,12 @@ class LinkGuardian(commands.Cog):
         """Set the modlog channel where moderation actions like bans will be logged."""
         await self.config.guild(ctx.guild).modlog_channel.set(channel.id)
         await ctx.send(f"Modlog channel set to: {channel.mention}")
+        log.info(
+            "LinkGuardian modlog channel set to %s by %s in guild %s",
+            channel.id,
+            ctx.author,
+            ctx.guild.id,
+        )
 
     @linkguardian_setgroup.command(name="punishment")
     @checks.admin_or_permissions(manage_guild=True)
@@ -562,12 +655,27 @@ class LinkGuardian(commands.Cog):
         else:
             await ctx.send("Senders of malicious links will be informed only.")
 
+        log.info(
+            "LinkGuardian punishment set to %s (role=%s, channel=%s) by %s in guild %s",
+            act,
+            role.id if act == "punish" else None,
+            channel.id if channel else None,
+            ctx.author,
+            ctx.guild.id,
+        )
+
     @linkguardian_setgroup.command(name="reportschannel")
     @checks.admin_or_permissions(manage_guild=True)
     async def set_reports_channel(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
         """Set the channel where reports will be sent."""
         await self.config.guild(ctx.guild).report_channel.set(channel.id)
         await ctx.send(f"Reports channel set to: {channel.mention}")
+        log.info(
+            "LinkGuardian reports channel set to %s by %s in guild %s",
+            channel.id,
+            ctx.author,
+            ctx.guild.id,
+        )
 
     @linkguardian_setgroup.command(name="threshold")
     @checks.admin_or_permissions(manage_guild=True)
@@ -580,7 +688,14 @@ class LinkGuardian(commands.Cog):
         try:
             await self.config.guild(ctx.guild).threshold.set(threshold)
             await ctx.send(f"VirusTotal threshold set to {threshold} positive returns")
+            log.info(
+                "LinkGuardian threshold set to %s by %s in guild %s",
+                threshold,
+                ctx.author,
+                ctx.guild.id,
+            )
         except Exception:  # pragma: no cover – defensive
+            log.exception("Failed to set VirusTotal threshold in guild %s", ctx.guild.id)
             await ctx.send("Failed to set the threshold – an unexpected error occurred.")
 
     # ----------------------------------------------------------------
@@ -670,10 +785,12 @@ class LinkGuardian(commands.Cog):
     async def _send_dm_to_user(self, member: discord.Member, embed: discord.Embed) -> None:
         """Send a DM to ``member`` if the guild configuration permits it."""
         if not await self.config.guild(member.guild).dmuser():
+            log.debug("DM notifications disabled for guild %s – skipping DM.", member.guild.id)
             return
 
         try:
             await member.send(embed=embed)
+            log.debug("Sent DM notification to user %s (%s).", member, member.id)
         except discord.Forbidden:
             log.warning("Cannot DM user %s (%s) – blocked or privacy settings.", member, member.id)
         except discord.HTTPException as exc:
@@ -693,6 +810,7 @@ class LinkGuardian(commands.Cog):
 
         try:
             await channel.send(embed=embed)
+            log.debug("Posted report embed to channel %s in guild %s", channel_id, guild.id)
         except discord.Forbidden:
             log.warning("Missing permissions to send to reports channel %s", channel_id)
         except discord.HTTPException as exc:
@@ -714,21 +832,61 @@ class LinkGuardian(commands.Cog):
         """
         timeout = aiohttp.ClientTimeout(total=10)
         for attempt in range(1, VT_SCAN_MAX_ATTEMPTS + 1):
-            async with self._http.get(url, headers=headers, timeout=timeout) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if attempt > 1:
-                        await self._debug(guild, f"VirusTotal report ready on attempt {attempt}.")
-                    return data.get("data", {}).get("attributes", {})
-                if resp.status != 404 or attempt == VT_SCAN_MAX_ATTEMPTS:
-                    log.error(
-                        "VirusTotal request failed with status %s "
-                        "(url=%s, attempts=%s)",
-                        resp.status,
+            started = time.monotonic()
+            try:
+                async with self._http.get(url, headers=headers, timeout=timeout) as resp:
+                    log.debug(
+                        "VirusTotal response: GET %s -> %s %s (%.2fs, attempt %d/%d)",
                         url,
+                        resp.status,
+                        resp.reason or "",
+                        time.monotonic() - started,
                         attempt,
+                        VT_SCAN_MAX_ATTEMPTS,
                     )
-                    return None
+                    if resp.status == 200:
+                        try:
+                            data = await resp.json()
+                        except (aiohttp.ClientError, ValueError) as exc:
+                            log.error(
+                                "VirusTotal response was not valid JSON (url=%s): %s", url, exc
+                            )
+                            return None
+                        log.debug(
+                            "VirusTotal report received for %s (attempt %d/%d).",
+                            url,
+                            attempt,
+                            VT_SCAN_MAX_ATTEMPTS,
+                        )
+                        return data.get("data", {}).get("attributes", {})
+                    if resp.status != 404 or attempt == VT_SCAN_MAX_ATTEMPTS:
+                        log.error(
+                            "VirusTotal request failed with status %s "
+                            "(url=%s, attempts=%s)",
+                            resp.status,
+                            url,
+                            attempt,
+                        )
+                        return None
+            except asyncio.TimeoutError:
+                log.error(
+                    "VirusTotal request timed out after 10s (url=%s, attempt %d/%d).",
+                    url,
+                    attempt,
+                    VT_SCAN_MAX_ATTEMPTS,
+                )
+                return None
+            except aiohttp.ClientError as exc:
+                log.error(
+                    "VirusTotal request error (url=%s, attempt %d/%d): %s: %s",
+                    url,
+                    attempt,
+                    VT_SCAN_MAX_ATTEMPTS,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
+
             if await self._rate_limited(guild):
                 log.warning(
                     "API rate limit exceeded for guild %s – abandoning VT retry.", guild.id
@@ -782,19 +940,33 @@ class LinkGuardian(commands.Cog):
         if parsed.scheme != "https" or not host or _IP_REGEX.fullmatch(host):
             return None
 
+        port = parsed.port or 443
         context = ssl.create_default_context()
+        log.debug("TLS handshake: %s:%s", host, port)
         try:
             _reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(
-                    host, parsed.port or 443, ssl=context, server_hostname=host
-                ),
+                asyncio.open_connection(host, port, ssl=context, server_hostname=host),
                 timeout=TLS_CHECK_TIMEOUT,
             )
         except ssl.SSLCertVerificationError as exc:
-            log.debug("TLS validation failed for %s: %s", host, exc)
+            log.debug("TLS validation failed for %s:%s: %s", host, port, exc)
             return self._classify_tls_error(exc)
-        except (ssl.SSLError, OSError, asyncio.TimeoutError):
-            log.debug("TLS check skipped for %s – no usable TLS endpoint.", host)
+        except asyncio.TimeoutError:
+            log.debug(
+                "TLS check skipped for %s:%s – handshake timed out after %ss.",
+                host,
+                port,
+                TLS_CHECK_TIMEOUT,
+            )
+            return None
+        except (ssl.SSLError, OSError) as exc:
+            log.debug(
+                "TLS check skipped for %s:%s – no usable TLS endpoint (%s: %s).",
+                host,
+                port,
+                type(exc).__name__,
+                exc,
+            )
             return None
 
         try:
@@ -832,10 +1004,17 @@ class LinkGuardian(commands.Cog):
         addresses = self._extract_addresses(message.content)
         if not addresses:
             return
-        await self._debug(guild, f"Addresses found: {addresses}")
+        await self._debug(
+            guild,
+            f"Scanning message {message.id} from {message.author} "
+            f"({getattr(message.channel, 'name', message.channel)}) in guild {guild.id}: "
+            f"addresses={addresses}",
+        )
 
         if cfg["track_links"]:
             await self._record_links(guild, addresses)
+        else:
+            log.debug("Link tracking disabled for guild %s – skipping stats.", guild.id)
 
         headers = {"x-apikey": api_key}
         for raw in addresses:
@@ -845,6 +1024,7 @@ class LinkGuardian(commands.Cog):
             # shortener still blocks without fetching, but a trusted shortener
             # must not vouch for whatever destination it redirects to.
             if self._is_shortener(host):
+                log.debug("Detected URL shortener: %s (from %s)", host, raw)
                 known = self._lookup_trust_list(host)
                 if known is not None and known[1]:
                     log.info("%s matches denylisted %s, blocking...", host, known[0])
@@ -854,8 +1034,16 @@ class LinkGuardian(commands.Cog):
                     expanded = await self._expand_url(raw)
                     await self._debug(guild, f"Expanded {raw} -> {expanded}")
                     raw = expanded
+                else:
+                    log.debug("Link expansion disabled for guild %s – checking short URL as-is.", guild.id)
 
             if not await self._check_address(guild, message, raw, headers, cfg):
+                log.info(
+                    "VirusTotal request budget exhausted for guild %s – "
+                    "skipping remaining addresses in message %s.",
+                    guild.id,
+                    message.id,
+                )
                 return
 
     async def _check_address(
@@ -914,7 +1102,7 @@ class LinkGuardian(commands.Cog):
             # the object ID, so encode the fragment-less URL or the lookup 404s.
             # The API also expects a base64-url-safe representation without padding.
             clean = urllib.parse.urldefrag(raw)[0]
-            log.info("CLEAN URL: %s", clean)
+            log.debug("Normalized URL for VirusTotal lookup: %s", clean)
             encoded = base64.urlsafe_b64encode(clean.encode()).decode().rstrip("=")
             vt_url = f"{VIRUS_TOTAL_API}/urls/{encoded}"
 
@@ -999,6 +1187,17 @@ class LinkGuardian(commands.Cog):
     ) -> None:
         """Create the report embed, apply punishment and notify the user/reports channel."""
         member = message.author
+        log.info(
+            "Bad link tripped in guild %s: user=%s (%s) link=%s "
+            "malicious=%s suspicious=%s scanners=%s",
+            guild.id,
+            member,
+            member.id,
+            link,
+            num_malicious,
+            num_suspicious,
+            total_scanners,
+        )
         cfg = await self.config.guild(guild).all()
         await self._mark_flagged(guild, link)
 
@@ -1026,7 +1225,23 @@ class LinkGuardian(commands.Cog):
         embed.set_footer(text=f"Total Scanners: {total_scanners}")
 
         if num_malicious >= 1 or num_suspicious > cfg["threshold"]:
+            log.info(
+                "Punishment threshold met in guild %s – applying '%s' punishment to %s (%s).",
+                guild.id,
+                cfg["punishment_action"],
+                member,
+                member.id,
+            )
             await self._apply_punishment(message, cfg, embed)
+        else:
+            log.debug(
+                "Punishment threshold not met in guild %s "
+                "(malicious=%s, suspicious=%s, threshold=%s) – no action taken.",
+                guild.id,
+                num_malicious,
+                num_suspicious,
+                cfg["threshold"],
+            )
 
         await self._send_dm_to_user(member, embed)
         await self._send_to_reports_channel(guild, embed)
@@ -1044,6 +1259,7 @@ class LinkGuardian(commands.Cog):
             )
             try:
                 await guild.ban(member, reason="Malicious link detected")
+                log.info("Banned %s (%s) in guild %s for malicious link.", member, member.id, guild.id)
             except discord.Forbidden:
                 log.error("Missing permissions to ban %s (%s)", member, member.id)
             except discord.HTTPException as exc:
@@ -1066,11 +1282,18 @@ class LinkGuardian(commands.Cog):
                 guild, member, reason="Malicious link detected", action_type="softban"
             )
             try:
-                await member.remove_roles(
-                    *[r for r in member.roles if r != guild.default_role]
-                )
+                removed = [r for r in member.roles if r != guild.default_role]
+                await member.remove_roles(*removed)
                 if jail_role:
                     await member.add_roles(jail_role)
+                log.info(
+                    "Removed %d role(s) from %s (%s) and applied jail role %s in guild %s.",
+                    len(removed),
+                    member,
+                    member.id,
+                    jail_role.name if jail_role else "none",
+                    guild.id,
+                )
             except discord.Forbidden:
                 log.warning(
                     "Missing permissions to modify roles for %s (%s)", member, member.id
@@ -1081,8 +1304,15 @@ class LinkGuardian(commands.Cog):
         if not any(role.id in cfg["excluded_roles"] for role in member.roles):
             try:
                 await message.delete()
+                log.debug(
+                    "Deleted message %s from %s (%s) in guild %s.",
+                    message.id,
+                    member,
+                    member.id,
+                    guild.id,
+                )
             except discord.NotFound:
-                log.debug("Message already deleted.")
+                log.debug("Message %s already deleted.", message.id)
             except discord.Forbidden:
                 log.warning(
                     "Missing permissions to delete message from %s (%s).", member, member.id
