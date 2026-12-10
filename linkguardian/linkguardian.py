@@ -76,8 +76,11 @@ class LinkGuardian(commands.Cog):
             expand_links=True,
             tls_checks=True,
             track_links=True,
-            # host -> {"count": int, "last_seen": unix ts, "flagged": bool}
-            link_stats={},
+            # host -> {"count": int, "last_seen": unix ts, "flagged": bool}.
+            # Registered as ``None`` (a value), not ``{}``: an empty-dict
+            # default would make Config treat it as a dynamic group, which
+            # has no ``apply()``.
+            link_stats=None,
         )
 
         # Runtime state
@@ -204,7 +207,8 @@ class LinkGuardian(commands.Cog):
         """Increment per-guild hit counters for every host found in a message."""
         now = int(time.time())
 
-        def updater(stats: JSONDict) -> JSONDict:
+        def updater(stats: Optional[JSONDict]) -> JSONDict:
+            stats = dict(stats) if stats else {}
             for raw in addresses:
                 host = self._host_of(raw)
                 entry = stats.get(host)
@@ -228,7 +232,8 @@ class LinkGuardian(commands.Cog):
         """Remember that ``link`` tripped a bad-link verdict at least once in this guild."""
         host = self._host_of(link)
 
-        def updater(stats: JSONDict) -> JSONDict:
+        def updater(stats: Optional[JSONDict]) -> JSONDict:
+            stats = dict(stats) if stats else {}
             entry = stats.setdefault(host, {"count": 0, "last_seen": int(time.time())})
             entry["flagged"] = True
             return stats
@@ -381,7 +386,7 @@ class LinkGuardian(commands.Cog):
         tracking is on.  ``limit`` is between 1 and 25.
         """
         limit = max(1, min(limit, 25))
-        stats = await self.config.guild(ctx.guild).link_stats()
+        stats = await self.config.guild(ctx.guild).link_stats() or {}
         if not stats:
             await ctx.send("No links have been tracked yet.")
             return
@@ -622,7 +627,7 @@ class LinkGuardian(commands.Cog):
             inline=False,
         )
         embed.add_field(
-            name="Tracked hosts", value=str(len(cfg["link_stats"])), inline=False
+            name="Tracked hosts", value=str(len(cfg["link_stats"] or {})), inline=False
         )
 
         excluded_names = ", ".join(
