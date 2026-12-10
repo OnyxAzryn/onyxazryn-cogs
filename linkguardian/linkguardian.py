@@ -76,12 +76,13 @@ class LinkGuardian(commands.Cog):
             expand_links=True,
             tls_checks=True,
             track_links=True,
-            # host -> {"count": int, "last_seen": unix ts, "flagged": bool}.
-            # Registered as ``None`` (a value), not ``{}``: any dict default
-            # makes Config treat the name as a Group, which conflicts with
-            # storing the whole stats dict under it.  Mutations are guarded
-            # with ``get_lock()`` since Config has no atomic apply.
-            link_hits=None,
+            # host -> {"count": int, "last_seen": unix ts, "flagged": bool},
+            # JSON-encoded as a single string value.  A dict default would
+            # register a Group, and storing a real dict under a value default
+            # breaks ``group.all()`` merges on older Config versions, so the
+            # payload is kept as a string and parsed in code.  Mutations are
+            # guarded with ``get_lock()`` since Config has no atomic apply.
+            link_hits="",
         )
 
         # Runtime state
@@ -139,6 +140,13 @@ class LinkGuardian(commands.Cog):
             domains = []
 
         return frozenset(domain.lower() for domain in domains)
+
+    async def cog_load(self) -> None:
+        """Re-encode any legacy dict-form link stats as the JSON-string form."""
+        for guild_id, data in (await self.config.all_guilds()).items():
+            legacy = data.get("link_hits")
+            if isinstance(legacy, dict):
+                await self.config.guild_from_id(guild_id).link_hits.set(json.dumps(legacy))
 
     async def cog_unload(self) -> None:
         """Close the aiohttp session when the cog is unloaded."""
@@ -204,12 +212,25 @@ class LinkGuardian(commands.Cog):
         """Normalise a URL/IP string down to the lowercased host used as stats key."""
         return (urllib.parse.urlparse(address).hostname or address).lower()
 
+    @staticmethod
+    def _parse_link_hits(raw: Any) -> JSONDict:
+        """Decode the stored ``link_hits`` payload, tolerating legacy/None forms."""
+        if isinstance(raw, dict):
+            return dict(raw)
+        if isinstance(raw, str) and raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+        return {}
+
     async def _record_links(self, guild: discord.Guild, addresses: set[str]) -> None:
         """Increment per-guild hit counters for every host found in a message."""
         now = int(time.time())
         value = self.config.guild(guild).link_hits
         async with value.get_lock():
-            stats: JSONDict = await value() or {}
+            stats = self._parse_link_hits(await value())
             for raw in addresses:
                 host = self._host_of(raw)
                 entry = stats.get(host)
@@ -225,17 +246,17 @@ class LinkGuardian(commands.Cog):
                     reverse=True,
                 )
                 stats = dict(ranked[:MAX_TRACKED_LINKS])
-            await value.set(stats)
+            await value.set(json.dumps(stats))
 
     async def _mark_flagged(self, guild: discord.Guild, link: str) -> None:
         """Remember that ``link`` tripped a bad-link verdict at least once in this guild."""
         host = self._host_of(link)
         value = self.config.guild(guild).link_hits
         async with value.get_lock():
-            stats: JSONDict = await value() or {}
+            stats = self._parse_link_hits(await value())
             entry = stats.setdefault(host, {"count": 0, "last_seen": int(time.time())})
             entry["flagged"] = True
-            await value.set(stats)
+            await value.set(json.dumps(stats))
 
     def _is_shortener(self, host: str) -> bool:
         """Return ``True`` when ``host`` is a known link-shortening domain."""
@@ -383,7 +404,7 @@ class LinkGuardian(commands.Cog):
         tracking is on.  ``limit`` is between 1 and 25.
         """
         limit = max(1, min(limit, 25))
-        stats = await self.config.guild(ctx.guild).link_hits() or {}
+        stats = self._parse_link_hits(await self.config.guild(ctx.guild).link_hits())
         if not stats:
             await ctx.send("No links have been tracked yet.")
             return
@@ -624,7 +645,9 @@ class LinkGuardian(commands.Cog):
             inline=False,
         )
         embed.add_field(
-            name="Tracked hosts", value=str(len(cfg["link_hits"] or {})), inline=False
+            name="Tracked hosts",
+            value=str(len(self._parse_link_hits(cfg["link_hits"]))),
+            inline=False,
         )
 
         excluded_names = ", ".join(
