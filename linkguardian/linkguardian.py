@@ -32,6 +32,8 @@ from .constants import (
     TLS_CHECK_TIMEOUT,
     URL_REGEX,
     VIRUS_TOTAL_API,
+    VT_SCAN_MAX_ATTEMPTS,
+    VT_SCAN_RETRY_DELAY,
     X509_V_ERR_CERT_HAS_EXPIRED,
     X509_V_ERR_CERT_NOT_YET_VALID,
     X509_V_ERR_HOSTNAME_MISMATCH,
@@ -700,16 +702,45 @@ class LinkGuardian(commands.Cog):
     #  Core link-checking logic
     # ----------------------------------------------------------------
     async def _get_vt_attributes(
-        self, url: str, headers: Dict[str, str]
+        self, guild: discord.Guild, url: str, headers: Dict[str, str]
     ) -> Optional[JSONDict]:
-        """Fetch the VirusTotal ``attributes`` object for a URL/IP; ``None`` on failure."""
+        """
+        Fetch the VirusTotal ``attributes`` object for a URL/IP; ``None`` on failure.
+
+        A 404 means the report is not available yet because the scan has not
+        completed, so the lookup is retried up to ``VT_SCAN_MAX_ATTEMPTS``
+        times with ``VT_SCAN_RETRY_DELAY`` seconds between attempts.  Each
+        retry still consumes the guild's shared request budget.
+        """
         timeout = aiohttp.ClientTimeout(total=10)
-        async with self._http.get(url, headers=headers, timeout=timeout) as resp:
-            if resp.status != 200:
-                log.error("VirusTotal request failed with status %s (url=%s)", resp.status, url)
+        for attempt in range(1, VT_SCAN_MAX_ATTEMPTS + 1):
+            async with self._http.get(url, headers=headers, timeout=timeout) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if attempt > 1:
+                        await self._debug(guild, f"VirusTotal report ready on attempt {attempt}.")
+                    return data.get("data", {}).get("attributes", {})
+                if resp.status != 404 or attempt == VT_SCAN_MAX_ATTEMPTS:
+                    log.error(
+                        "VirusTotal request failed with status %s "
+                        "(url=%s, attempts=%s)",
+                        resp.status,
+                        url,
+                        attempt,
+                    )
+                    return None
+            if await self._rate_limited(guild):
+                log.warning(
+                    "API rate limit exceeded for guild %s – abandoning VT retry.", guild.id
+                )
                 return None
-            data = await resp.json()
-        return data.get("data", {}).get("attributes", {})
+            await self._debug(
+                guild,
+                f"VirusTotal report not ready (404) – retry {attempt + 1}/"
+                f"{VT_SCAN_MAX_ATTEMPTS} in {VT_SCAN_RETRY_DELAY}s",
+            )
+            await asyncio.sleep(VT_SCAN_RETRY_DELAY)
+        return None
 
     @staticmethod
     def _categorize_engines(attributes: JSONDict) -> Tuple[List[str], List[str], int]:
@@ -879,15 +910,16 @@ class LinkGuardian(commands.Cog):
             vt_url = f"{VIRUS_TOTAL_API}/ip_addresses/{host}"
         else:
             scan_type = "url"
-            # VirusTotal normalises URLs by dropping the fragment before computing
+            # VirusTotal normalizes URLs by dropping the fragment before computing
             # the object ID, so encode the fragment-less URL or the lookup 404s.
             # The API also expects a base64-url-safe representation without padding.
             clean = urllib.parse.urldefrag(raw)[0]
+            log.info("CLEAN URL: %s", clean)
             encoded = base64.urlsafe_b64encode(clean.encode()).decode().rstrip("=")
             vt_url = f"{VIRUS_TOTAL_API}/urls/{encoded}"
 
         await self._debug(guild, f"VirusTotal request URL: {vt_url} (type={scan_type})")
-        attributes = await self._get_vt_attributes(vt_url, headers)
+        attributes = await self._get_vt_attributes(guild, vt_url, headers)
         if attributes is None:
             return True
 

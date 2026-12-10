@@ -15,6 +15,10 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 )
 VIRUS_TOTAL_API = "https://www.virustotal.com/api/v3"
+# A 404 on a URL/IP lookup means the scan has not finished yet, so the
+# lookup is retried up to VT_SCAN_MAX_ATTEMPTS times, spaced apart.
+VT_SCAN_MAX_ATTEMPTS = 3
+VT_SCAN_RETRY_DELAY = 5  # Seconds to wait between retries.
 IDENTIFIER = 923480957876572539
 TLS_CHECK_TIMEOUT = 5  # Seconds allowed for a TLS handshake during certificate validation.
 # OpenSSL X509 verification error codes (X509_STORE_CTX_get_error), surfaced through
