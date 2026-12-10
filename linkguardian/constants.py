@@ -16,3 +16,9 @@ BROWSER_UA = (
 )
 VIRUS_TOTAL_API = "https://www.virustotal.com/api/v3"
 IDENTIFIER = 923480957876572539
+TLS_CHECK_TIMEOUT = 5  # Seconds allowed for a TLS handshake during certificate validation.
+# OpenSSL X509 verification error codes (X509_STORE_CTX_get_error), surfaced through
+# ssl.SSLCertVerificationError.verify_code.  Used to classify certificate failures.
+X509_V_ERR_CERT_NOT_YET_VALID = 9
+X509_V_ERR_CERT_HAS_EXPIRED = 10
+X509_V_ERR_HOSTNAME_MISMATCH = 62

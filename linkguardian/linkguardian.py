@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 import re
+import ssl
 import time
 import urllib.parse
 from collections import defaultdict, deque
@@ -27,8 +28,12 @@ from .constants import (
     RATE_LIMIT,
     REDIRECT_STATUSES,
     TIME_WINDOW,
+    TLS_CHECK_TIMEOUT,
     URL_REGEX,
     VIRUS_TOTAL_API,
+    X509_V_ERR_CERT_HAS_EXPIRED,
+    X509_V_ERR_CERT_NOT_YET_VALID,
+    X509_V_ERR_HOSTNAME_MISMATCH,
 )
 from .utils import read_domain_list_file, read_hosts_file_domains
 
@@ -68,6 +73,7 @@ class LinkGuardian(commands.Cog):
             dmuser=True,
             modlog_channel=None,
             expand_links=True,
+            tls_checks=True,
         )
 
         # Runtime state
@@ -352,6 +358,21 @@ class LinkGuardian(commands.Cog):
             "before checking them."
         )
 
+    @linkguardian_setgroup.command(name="tls")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def linkguardian_tls(self, ctx: commands.Context) -> None:
+        """
+        Enable/Disable TLS certificate checks on URL checks.
+
+        When enabled, every HTTPS URL is validated for a trusted certificate
+        chain, a hostname (SNI) match and a valid (unexpired) certificate.
+        """
+        tls_checks = await self._toggle_flag(ctx.guild, "tls_checks")
+        await ctx.send(
+            f"LinkGuardian {'will' if tls_checks else 'will not'} validate TLS certificates "
+            "(trusted chain, hostname match, expiry) when checking HTTPS links."
+        )
+
     @linkguardian_setgroup.command(name="exclude")
     @checks.admin_or_permissions(manage_guild=True)
     async def exclude_roles(self, ctx: commands.Context, *roles: discord.Role) -> None:
@@ -490,6 +511,11 @@ class LinkGuardian(commands.Cog):
             value=self._status_text(cfg["expand_links"]),
             inline=False,
         )
+        embed.add_field(
+            name="TLS certificate checks",
+            value=self._status_text(cfg["tls_checks"]),
+            inline=False,
+        )
 
         excluded_names = ", ".join(
             role.name
@@ -562,6 +588,67 @@ class LinkGuardian(commands.Cog):
         suspicious = [name for name, res in analysis.items() if res.get("category") == "suspicious"]
         return malicious, suspicious, len(analysis)
 
+    @staticmethod
+    def _classify_tls_error(exc: ssl.SSLCertVerificationError) -> str:
+        """Map an OpenSSL verification error onto a short human-readable label."""
+        code = getattr(exc, "verify_code", None)
+        message = (getattr(exc, "verify_message", "") or str(exc)).lower()
+
+        if code == X509_V_ERR_CERT_HAS_EXPIRED or "expired" in message:
+            return "certificate expired"
+        if code == X509_V_ERR_CERT_NOT_YET_VALID or "not yet valid" in message:
+            return "certificate not yet valid"
+        if code == X509_V_ERR_HOSTNAME_MISMATCH or "hostname mismatch" in message:
+            return "certificate hostname mismatch"
+        return "untrusted certificate chain"
+
+    async def _check_tls_certificate(self, url: str) -> Optional[str]:
+        """
+        Validate the TLS certificate presented by an ``https`` URL's host.
+
+        Performs a handshake with full verification (trusted chain, validity
+        dates and hostname/SNI match) and returns a short label describing the
+        first problem found, or ``None`` when the certificate is fine.
+        Non-HTTPS URLs, bare IP literals and hosts that simply cannot be
+        reached return ``None`` so unreachable servers are never punished for
+        connectivity problems.
+        """
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname
+        if parsed.scheme != "https" or not host or _IP_REGEX.fullmatch(host):
+            return None
+
+        context = ssl.create_default_context()
+        try:
+            _reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    host, parsed.port or 443, ssl=context, server_hostname=host
+                ),
+                timeout=TLS_CHECK_TIMEOUT,
+            )
+        except ssl.SSLCertVerificationError as exc:
+            log.debug("TLS validation failed for %s: %s", host, exc)
+            return self._classify_tls_error(exc)
+        except (ssl.SSLError, OSError, asyncio.TimeoutError):
+            log.debug("TLS check skipped for %s – no usable TLS endpoint.", host)
+            return None
+
+        try:
+            ssl_object = writer.get_extra_info("ssl_object")
+            cert = ssl_object.getpeercert() if ssl_object else None
+            log.debug(
+                "TLS validated for %s%s",
+                host,
+                f" (protocol {ssl_object.version()}, expires {cert['notAfter']})" if cert else "",
+            )
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (ssl.SSLError, OSError):
+                pass
+        return None
+
     async def check_links(self, message: discord.Message) -> None:
         """Entry point – scans a message for URLs / IPs and reacts if needed."""
         # Ignore DMs, bots and disabled guilds.
@@ -631,6 +718,18 @@ class LinkGuardian(commands.Cog):
             else:
                 log.info("%s matches allowlisted %s, allowing...", host, matched_entry)
             return True
+
+        # TLS validation runs before VirusTotal so a broken certificate blocks
+        # without consuming the guild's limited request budget.
+        if cfg["tls_checks"]:
+            tls_issue = await self._check_tls_certificate(raw)
+            if tls_issue is not None:
+                log.info("%s failed TLS validation (%s), blocking...", host, tls_issue)
+                await self._debug(guild, f"TLS validation failure for {raw}: {tls_issue}")
+                await self.handle_bad_link(
+                    guild, message, 1, 0, 1, host, [f"TLS: {tls_issue}"], []
+                )
+                return True
 
         if await self._rate_limited(guild):
             log.warning(
