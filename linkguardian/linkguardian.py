@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import json
 import logging
 import re
 import ssl
 import time
 import urllib.parse
+import uuid
 from collections import defaultdict, deque
 from datetime import UTC, datetime
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
@@ -42,6 +44,44 @@ from .utils import read_domain_list_file, read_hosts_file_domains
 
 log = logging.getLogger("red.OnyxAzryn-Cogs.LinkGuardian")
 log.setLevel(logging.DEBUG)  # Debug entries are emitted; admins can toggle via config.
+
+# Short ID tying together every log line produced while one action (a message
+# scan or a command invocation) is processed.  ``_begin_action`` sets it at
+# the entry point and the filter below injects it into every record, so no
+# helper needs to plumb the ID through its own calls.  ContextVars are copied
+# per asyncio task, which matches Red dispatching each event/command in its
+# own task, so concurrent actions never share an ID.
+_CORRELATION_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "linkguardian_correlation_id", default=""
+)
+
+
+class _CorrelationFilter(logging.Filter):
+    """Prefix every record logged during an action with that action's ID."""
+
+    def __init__(self) -> None:
+        super().__init__("linkguardian_correlation")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        correlation_id = _CORRELATION_ID.get()
+        if correlation_id:
+            # Hex prefix only – it never introduces stray ``%`` conversions.
+            record.msg = f"[{correlation_id}] {record.msg}"
+        return True
+
+
+# Named loggers survive cog reloads, so drop any filter from a previous
+# module instance before adding ours to keep prefixes from stacking up.
+log.filters[:] = [f for f in log.filters if getattr(f, "name", None) != "linkguardian_correlation"]
+log.addFilter(_CorrelationFilter())
+
+
+def _begin_action() -> str:
+    """Mint a correlation ID for the action running in the current task."""
+    correlation_id = uuid.uuid4().hex[:8]
+    _CORRELATION_ID.set(correlation_id)
+    return correlation_id
+
 
 JSONDict = Dict[str, Any]
 
@@ -426,6 +466,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_toggle(self, ctx: commands.Context) -> None:
         """Toggle link checking."""
+        _begin_action()
         if not await self.ensure_api_key(ctx):
             return
 
@@ -437,6 +478,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def reset_settings(self, ctx: commands.Context) -> None:
         """Reset LinkGuardian settings to default."""
+        _begin_action()
         await self.config.guild(ctx.guild).clear()
         await ctx.send("LinkGuardian settings have been reset to default.")
         log.info("LinkGuardian settings reset to default by %s in guild %s", ctx.author, ctx.guild.id)
@@ -445,6 +487,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_status(self, ctx: commands.Context) -> None:
         """Show the current status of LinkGuardian settings."""
+        _begin_action()
         await ctx.send(embed=await self._get_status_embed(ctx.guild))
 
     @linkguardian.group(name="top", invoke_without_command=True)
@@ -456,6 +499,7 @@ class LinkGuardian(commands.Cog):
         Counts every host LinkGuardian has seen while enabled and link
         tracking is on.  ``limit`` is between 1 and 25.
         """
+        _begin_action()
         limit = max(1, min(limit, 25))
         stats = self._parse_link_hits(await self.config.guild(ctx.guild).link_hits())
         if not stats:
@@ -490,6 +534,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_top_clear(self, ctx: commands.Context) -> None:
         """Clear all tracked link statistics for this server."""
+        _begin_action()
         await self.config.guild(ctx.guild).link_hits.clear()
         await ctx.send("LinkGuardian link statistics have been cleared.")
         log.info(
@@ -505,6 +550,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_debug(self, ctx: commands.Context) -> None:
         """Toggle debugging logs."""
+        _begin_action()
         state = "enabled" if await self._toggle_flag(ctx.guild, "debug") else "disabled"
         await ctx.send(f"LinkGuardian debug logging is now {state}.")
         log.info(
@@ -515,6 +561,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_dmuser(self, ctx: commands.Context) -> None:
         """Enable/Disable Sending DM Notifications to the User."""
+        _begin_action()
         dmuser = await self._toggle_flag(ctx.guild, "dmuser")
         await ctx.send(
             f"LinkGuardian {'will' if dmuser else 'will not'} send a DM to the user when triggered."
@@ -530,6 +577,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_expand(self, ctx: commands.Context) -> None:
         """Enable/Disable expanding shortened links before checking them."""
+        _begin_action()
         expand = await self._toggle_flag(ctx.guild, "expand_links")
         await ctx.send(
             f"LinkGuardian {'will' if expand else 'will not'} expand shortened links "
@@ -551,6 +599,7 @@ class LinkGuardian(commands.Cog):
         When enabled, every HTTPS URL is validated for a trusted certificate
         chain, a hostname (SNI) match and a valid (unexpired) certificate.
         """
+        _begin_action()
         tls_checks = await self._toggle_flag(ctx.guild, "tls_checks")
         await ctx.send(
             f"LinkGuardian {'will' if tls_checks else 'will not'} validate TLS certificates "
@@ -567,6 +616,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_tracking(self, ctx: commands.Context) -> None:
         """Enable/Disable tracking link hits per server for the ``top`` command."""
+        _begin_action()
         track = await self._toggle_flag(ctx.guild, "track_links")
         await ctx.send(
             "LinkGuardian "
@@ -583,6 +633,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def exclude_roles(self, ctx: commands.Context, *roles: discord.Role) -> None:
         """Exclude or include the given roles from link checking."""
+        _begin_action()
         excluded = await self.config.guild(ctx.guild).excluded_roles()
         for role in roles:
             if role.id in excluded:
@@ -604,6 +655,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def set_modlog_channel(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
         """Set the modlog channel where moderation actions like bans will be logged."""
+        _begin_action()
         await self.config.guild(ctx.guild).modlog_channel.set(channel.id)
         await ctx.send(f"Modlog channel set to: {channel.mention}")
         log.info(
@@ -628,6 +680,7 @@ class LinkGuardian(commands.Cog):
         ``action`` can be ``warn``, ``ban`` or ``punish``.  ``punish`` requires
         both a role and a channel (the “jail” channel).
         """
+        _begin_action()
         act = action.lower()
         if act not in {"warn", "ban", "punish"}:
             await ctx.send("Invalid action. Please choose 'warn', 'ban', or 'punish'.")
@@ -668,6 +721,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def set_reports_channel(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
         """Set the channel where reports will be sent."""
+        _begin_action()
         await self.config.guild(ctx.guild).report_channel.set(channel.id)
         await ctx.send(f"Reports channel set to: {channel.mention}")
         log.info(
@@ -681,6 +735,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def set_threshold(self, ctx: commands.Context, threshold: int) -> None:
         """Set the threshold of number of malicious returns before taking action."""
+        _begin_action()
         if threshold <= 0:
             await ctx.send("Please provide a non‑negative number value for the threshold.")
             return
@@ -987,6 +1042,7 @@ class LinkGuardian(commands.Cog):
 
     async def check_links(self, message: discord.Message) -> None:
         """Entry point – scans a message for URLs / IPs and reacts if needed."""
+        _begin_action()
         # Ignore DMs, bots and disabled guilds.
         if not message.guild or message.author.bot:
             return
