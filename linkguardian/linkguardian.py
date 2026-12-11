@@ -118,6 +118,7 @@ class LinkGuardian(commands.Cog):
             expand_links=True,
             tls_checks=True,
             track_links=True,
+            scan_forwards=True,
             # host -> {"count": int, "last_seen": unix ts, "flagged": bool},
             # JSON-encoded as a single string value.  A dict default would
             # register a Group, and storing a real dict under a value default
@@ -254,6 +255,23 @@ class LinkGuardian(commands.Cog):
     def _extract_addresses(content: str) -> set[str]:
         """Pull URLs, IPv4 and IPv6 addresses from a message string (deduplicated)."""
         return set(_UNIFIED_REGEX.findall(content))
+
+    def _extract_forwarded_addresses(self, message: discord.Message) -> set[str]:
+        """
+        Pull addresses from the text carried by forwarded message snapshots.
+
+        When a message is forwarded, the forwarded text lives in
+        ``message.message_snapshots`` instead of ``message.content``, so the
+        regular content scan misses it.  Only the direct snapshot's own text
+        is read; Discord does not nest a forward-of-a-forward's text in the
+        API payload.  The attribute only exists on forwards (and on
+        discord.py 2.4+), hence the defensive ``getattr``.
+        """
+        snapshots = getattr(message, "message_snapshots", None) or []
+        text = "\n".join(snap.content for snap in snapshots if getattr(snap, "content", ""))
+        if not text:
+            return set()
+        return self._extract_addresses(text)
 
     @staticmethod
     def _host_of(address: str) -> str:
@@ -629,6 +647,23 @@ class LinkGuardian(commands.Cog):
             ctx.guild.id,
         )
 
+    @linkguardian_setgroup.command(name="forwards")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def linkguardian_forwards(self, ctx: commands.Context) -> None:
+        """Enable/Disable scanning links inside forwarded messages."""
+        _begin_action()
+        scan = await self._toggle_flag(ctx.guild, "scan_forwards")
+        await ctx.send(
+            "LinkGuardian "
+            f"{'will' if scan else 'will not'} scan links inside forwarded messages."
+        )
+        log.info(
+            "LinkGuardian forward scanning %s by %s in guild %s",
+            "enabled" if scan else "disabled",
+            ctx.author,
+            ctx.guild.id,
+        )
+
     @linkguardian_setgroup.command(name="exclude")
     @checks.admin_or_permissions(manage_guild=True)
     async def exclude_roles(self, ctx: commands.Context, *roles: discord.Role) -> None:
@@ -814,6 +849,11 @@ class LinkGuardian(commands.Cog):
         embed.add_field(
             name="Track link hits",
             value=self._status_text(cfg["track_links"]),
+            inline=False,
+        )
+        embed.add_field(
+            name="Scan forwarded messages",
+            value=self._status_text(cfg["scan_forwards"]),
             inline=False,
         )
         embed.add_field(
@@ -1058,13 +1098,27 @@ class LinkGuardian(commands.Cog):
             return
 
         addresses = self._extract_addresses(message.content)
+
+        # Forwards carry their text in message snapshots, invisible to a plain
+        # content scan, so merge those addresses in as well.  ``forward_only``
+        # keeps track of which findings came exclusively from the forwarded
+        # text so reports can note the delivery vector.
+        forwarded: set[str] = set()
+        if cfg["scan_forwards"]:
+            forwarded = self._extract_forwarded_addresses(message)
+        else:
+            log.debug("Forward scanning disabled for guild %s.", guild.id)
+        forward_only = forwarded - addresses
+        addresses |= forwarded
+
         if not addresses:
             return
         await self._debug(
             guild,
             f"Scanning message {message.id} from {message.author} "
             f"({getattr(message.channel, 'name', message.channel)}) in guild {guild.id}: "
-            f"addresses={addresses}",
+            f"addresses={addresses}"
+            + (f", forwarded_addresses={forward_only}" if forward_only else ""),
         )
 
         if cfg["track_links"]:
@@ -1074,6 +1128,7 @@ class LinkGuardian(commands.Cog):
 
         headers = {"x-apikey": api_key}
         for raw in addresses:
+            via_forward = raw in forward_only
             host = urllib.parse.urlparse(raw).hostname or raw
 
             # Shorteners must be unpacked before checking.  A denylisted
@@ -1084,7 +1139,9 @@ class LinkGuardian(commands.Cog):
                 known = self._lookup_trust_list(host)
                 if known is not None and known[1]:
                     log.info("%s matches denylisted %s, blocking...", host, known[0])
-                    await self.handle_bad_link(guild, message, 1, 0, 1, host, ["Denylist"], [])
+                    await self.handle_bad_link(
+                        guild, message, 1, 0, 1, host, ["Denylist"], [], forwarded=via_forward
+                    )
                     continue
                 if cfg["expand_links"]:
                     expanded = await self._expand_url(raw)
@@ -1093,7 +1150,9 @@ class LinkGuardian(commands.Cog):
                 else:
                     log.debug("Link expansion disabled for guild %s – checking short URL as-is.", guild.id)
 
-            if not await self._check_address(guild, message, raw, headers, cfg):
+            if not await self._check_address(
+                guild, message, raw, headers, cfg, forwarded=via_forward
+            ):
                 log.info(
                     "VirusTotal request budget exhausted for guild %s – "
                     "skipping remaining addresses in message %s.",
@@ -1109,9 +1168,13 @@ class LinkGuardian(commands.Cog):
         raw: str,
         headers: Dict[str, str],
         cfg: JSONDict,
+        forwarded: bool = False,
     ) -> bool:
         """
         Run trust-list and VirusTotal checks for a single URL or IP.
+
+        ``forwarded`` marks the address as arriving only through a forwarded
+        message snapshot, which is noted on any resulting report.
 
         Returns ``False`` when the guild's VirusTotal request budget is
         exhausted and no further addresses should be checked.
@@ -1125,7 +1188,9 @@ class LinkGuardian(commands.Cog):
             matched_entry, is_blocked = known
             if is_blocked:
                 log.info("%s matches denylisted %s, blocking...", host, matched_entry)
-                await self.handle_bad_link(guild, message, 1, 0, 1, host, ["Denylist"], [])
+                await self.handle_bad_link(
+                    guild, message, 1, 0, 1, host, ["Denylist"], [], forwarded=forwarded
+                )
             else:
                 log.info("%s matches allowlisted %s, allowing...", host, matched_entry)
             return True
@@ -1138,7 +1203,15 @@ class LinkGuardian(commands.Cog):
                 log.info("%s failed TLS validation (%s), blocking...", host, tls_issue)
                 await self._debug(guild, f"TLS validation failure for {raw}: {tls_issue}")
                 await self.handle_bad_link(
-                    guild, message, 1, 0, 1, host, [f"TLS: {tls_issue}"], []
+                    guild,
+                    message,
+                    1,
+                    0,
+                    1,
+                    host,
+                    [f"TLS: {tls_issue}"],
+                    [],
+                    forwarded=forwarded,
                 )
                 return True
 
@@ -1190,6 +1263,7 @@ class LinkGuardian(commands.Cog):
                 link_display,
                 malicious_engines,
                 suspicious_engines,
+                forwarded=forwarded,
             )
         else:
             log.info("%s passed all checks, allowing...", host)
@@ -1240,12 +1314,13 @@ class LinkGuardian(commands.Cog):
         link: str,
         malicious_engines: List[str],
         suspicious_engines: List[str],
+        forwarded: bool = False,
     ) -> None:
         """Create the report embed, apply punishment and notify the user/reports channel."""
         member = message.author
         log.info(
             "Bad link tripped in guild %s: user=%s (%s) link=%s "
-            "malicious=%s suspicious=%s scanners=%s",
+            "malicious=%s suspicious=%s scanners=%s forwarded=%s",
             guild.id,
             member,
             member.id,
@@ -1253,6 +1328,7 @@ class LinkGuardian(commands.Cog):
             num_malicious,
             num_suspicious,
             total_scanners,
+            forwarded,
         )
         cfg = await self.config.guild(guild).all()
         await self._mark_flagged(guild, link)
@@ -1268,6 +1344,12 @@ class LinkGuardian(commands.Cog):
         )
         embed.add_field(name="User", value=f"{member} ({member.id})", inline=False)
         embed.add_field(name="Link", value=link, inline=False)
+        if forwarded:
+            embed.add_field(
+                name="Delivered via",
+                value="Forwarded message – the sender may not have written the link.",
+                inline=False,
+            )
         embed.add_field(
             name="Malicious Engines",
             value=", ".join(malicious_engines) or "None",
