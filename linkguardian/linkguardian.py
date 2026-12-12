@@ -14,7 +14,7 @@ import urllib.parse
 import uuid
 from collections import defaultdict, deque
 from datetime import UTC, datetime
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 import discord
@@ -45,7 +45,7 @@ from .constants import (
     X509_V_ERR_CERT_NOT_YET_VALID,
     X509_V_ERR_HOSTNAME_MISMATCH,
 )
-from .utils import read_domain_list_file, read_hosts_file_domains
+from .utils import read_hosts_file_domains
 
 log = logging.getLogger("red.OnyxAzryn-Cogs.LinkGuardian")
 log.setLevel(logging.DEBUG)  # Debug entries are emitted; admins can toggle via config.
@@ -120,7 +120,6 @@ class LinkGuardian(commands.Cog):
             debug=False,
             dmuser=True,
             modlog_channel=None,
-            expand_links=True,
             tls_checks=True,
             track_links=True,
             scan_forwards=True,
@@ -173,9 +172,6 @@ class LinkGuardian(commands.Cog):
 
         log.info("Loaded %d trusted domains and %d blocked domains!", len(trusted), len(blocked))
 
-        self._shortener_domains: FrozenSet[str] = self._load_shortener_domains()
-        log.info("Loaded %d URL shortener domains!", len(self._shortener_domains))
-
         log.info("LinkGuardian Cog has loaded.")
 
     def _load_trust_lists(self) -> Tuple[List[str], List[str]]:
@@ -198,19 +194,6 @@ class LinkGuardian(commands.Cog):
                 log.exception("Failed to load blocklist %s", name)
 
         return trusted, blocked
-
-    def _load_shortener_domains(self) -> FrozenSet[str]:
-        """Load the bundled file containing known URL shortener domains."""
-        bundled_path = data_manager.bundled_data_path(self)
-
-        try:
-            with open(bundled_path / "url_shorteners.txt", encoding="utf-8") as f:
-                domains = read_domain_list_file(f)
-        except Exception:
-            log.exception("Failed to load url_shorteners.txt")
-            domains = []
-
-        return frozenset(domain.lower() for domain in domains)
 
     async def cog_load(self) -> None:
         """Start the link-hit flush loop."""
@@ -507,14 +490,6 @@ class LinkGuardian(commands.Cog):
         async with group.get_lock():
             await group.clear()
 
-    def _is_shortener(self, host: str) -> bool:
-        """Return ``True`` when ``host`` is a known link-shortening domain."""
-        labels = host.lower().split(".")
-        for i in range(len(labels)):
-            if ".".join(labels[i:]) in self._shortener_domains:
-                return True
-        return False
-
     @staticmethod
     def _ip_is_private(address: str) -> bool:
         """True if an IP string lies in non-global (unusable) address space.
@@ -564,14 +539,14 @@ class LinkGuardian(commands.Cog):
 
     def _unknown_seen_hosts(self, link_hits: JSONDict) -> List[Tuple[str, JSONDict]]:
         """
-        Tracked hosts that match no allowlist, denylist or shortener entry.
+        Tracked hosts that match no allowlist or denylist entry.
 
         These are the hosts VirusTotal had to judge because no bundled list
         covered them.  Ordered by hit count, most-hit first.
         """
         unknown = []
         for host, entry in link_hits.items():
-            if self._lookup_trust_list(host) is None and not self._is_shortener(host):
+            if self._lookup_trust_list(host) is None:
                 unknown.append((host, entry if isinstance(entry, dict) else {}))
         unknown.sort(
             key=lambda kv: (kv[1].get("count", 0), kv[1].get("last_seen", 0)), reverse=True
@@ -946,11 +921,7 @@ class LinkGuardian(commands.Cog):
         embed.add_field(name="Flagged hosts", value=str(flagged), inline=True)
         embed.add_field(
             name="Loaded lists",
-            value=(
-                f"Allowlist: {self._allow_count}\n"
-                f"Denylist: {self._deny_count}\n"
-                f"Shorteners: {len(self._shortener_domains)}"
-            ),
+            value=(f"Allowlist: {self._allow_count}\n" f"Denylist: {self._deny_count}"),
             inline=True,
         )
         embed.add_field(name="Uptime", value=self._uptime_text(), inline=True)
@@ -969,7 +940,7 @@ class LinkGuardian(commands.Cog):
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_stats_unknown(self, ctx: commands.Context, limit: int = 15) -> None:
         """
-        List seen hosts that appear on no allowlist, denylist or shortener list.
+        List seen hosts that appear on no allowlist or denylist.
 
         These are the hosts VirusTotal had to judge because none of the
         bundled lists covered them.  ``limit`` is between 1 and 25.
@@ -994,8 +965,7 @@ class LinkGuardian(commands.Cog):
         embed.set_footer(
             text=(
                 f"Showing {min(limit, len(unknown))} of {len(unknown)} · checked against "
-                f"{self._allow_count} allowlist, {self._deny_count} denylist and "
-                f"{len(self._shortener_domains)} shortener entries"
+                f"{self._allow_count} allowlist and {self._deny_count} denylist entries"
             )
         )
         await ctx.send(embed=embed)
@@ -1039,29 +1009,6 @@ class LinkGuardian(commands.Cog):
         log.info(
             "LinkGuardian DM notifications %s by %s in guild %s",
             "enabled" if dmuser else "disabled",
-            ctx.author,
-            ctx.guild.id,
-        )
-
-    @linkguardian_setgroup.command(name="expand")
-    @checks.admin_or_permissions(manage_guild=True)
-    async def linkguardian_expand(self, ctx: commands.Context) -> None:
-        """
-        Enable/Disable following redirect chains before checking links.
-
-        When enabled, every link is followed through its full redirect chain,
-        not just known shorteners, so an open redirect on a legitimate host
-        cannot hide the real destination.
-        """
-        _begin_action()
-        expand = await self._toggle_flag(ctx.guild, "expand_links")
-        await ctx.send(
-            f"LinkGuardian {'will' if expand else 'will not'} follow redirect chains "
-            "before checking links."
-        )
-        log.info(
-            "LinkGuardian link expansion %s by %s in guild %s",
-            "enabled" if expand else "disabled",
             ctx.author,
             ctx.guild.id,
         )
@@ -1296,9 +1243,7 @@ class LinkGuardian(commands.Cog):
             name="DM User", value=self._status_text(cfg["dmuser"]), inline=False
         )
         embed.add_field(
-            name="Follow redirect chains",
-            value=self._status_text(cfg["expand_links"]),
-            inline=False,
+            name="Follow redirect chains", value="✅ Always on", inline=False
         )
         embed.add_field(
             name="TLS certificate checks",
@@ -1623,16 +1568,11 @@ class LinkGuardian(commands.Cog):
                 )
                 continue
 
-            # Follow the redirect chain of every link, not just known
-            # shorteners: an open redirect on any legitimate host hides its
-            # destination just as well, and no host may vouch for whatever it
-            # redirects to.  Bare IPs (schemeless regex matches) have nothing
-            # to expand.
-            if not cfg["expand_links"]:
-                log.debug(
-                    "Link expansion disabled for guild %s – checking %s as-is.", guild.id, host
-                )
-            elif parsed.scheme in {"http", "https"}:
+            # Follow the redirect chain of every link: an open redirect on any
+            # legitimate host hides its destination just as well as a known
+            # shortener would, and no host may vouch for whatever it redirects
+            # to.  Bare IPs (schemeless regex matches) have nothing to expand.
+            if parsed.scheme in {"http", "https"}:
                 expanded = await self._expand_url(raw)
                 if expanded != raw:
                     await self._debug(guild, f"Expanded {raw} -> {expanded}")
