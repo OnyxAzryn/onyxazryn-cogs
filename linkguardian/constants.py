@@ -11,7 +11,10 @@ IPV6_REGEX = r'\b(?:[A-F0-9]{1,4}:){7}[A-F0-9]{1,4}\b'
 
 # Pre-compiled patterns used for every message scan.
 UNIFIED_REGEX = re.compile(f"(?i)({URL_REGEX}|{IPV4_REGEX}|{IPV6_REGEX})")
-IP_REGEX = re.compile(f"({IPV4_REGEX}|{IPV6_REGEX})")
+# Case-insensitive so lowercase IPv6 literals match too: without this, a
+# lowercase address extracted from a message would miss the denylist lookup
+# and be routed to VirusTotal as a URL instead of an IP.
+IP_REGEX = re.compile(f"({IPV4_REGEX}|{IPV6_REGEX})", re.IGNORECASE)
 # Exclude Quttera engine due to false positives, and calculate totals
 # Exclude CRDF, who returns 0.0.0.0 as Malicious
 EXCLUDED_ANALYZERS = ["Quttera", "CRDF"]
@@ -57,3 +60,47 @@ MAX_TRACKED_LINKS = 500
 # ``link_hits`` custom group.  One storage write per active guild per interval
 # instead of one per scanned message.
 LINK_HITS_FLUSH_INTERVAL = 60
+# ---------------------------------------------------------------------------
+# Upstream blocklist auto-refresh
+# ---------------------------------------------------------------------------
+# Denylist sources fetched into the cog data directory on a schedule instead
+# of being bundled as manual snapshots.  ``format`` selects the parser:
+# "hosts" parses ``0.0.0.0 <host>`` lines, "ip" parses one bare IP literal
+# per line.  The allowlist (trusted_domains.json) is deliberately NOT here:
+# an auto-fetched allowlist would let a compromised upstream vouch for
+# malicious hosts, so it stays bundled and manually curated.
+BLOCKLIST_SOURCES: Dict[str, Dict[str, str]] = {
+    "hosts.txt": {
+        "url": "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+        "format": "hosts",
+    },
+    "tif.txt": {
+        "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists-legacy/main/hosts/tif.txt",
+        "format": "hosts",
+    },
+    "ultimate.txt": {
+        "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists-legacy/main/hosts/ultimate.txt",
+        "format": "hosts",
+    },
+    "ips.txt": {
+        "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/ips/tif.txt",
+        "format": "ip",
+    },
+}
+# Seconds between refresh checks; a source is only re-fetched once its cached
+# copy is older than this.  Overridable with ``[p]linkguardian-blocklist``.
+BLOCKLIST_REFRESH_INTERVAL = 86400
+# Shorter retry spacing while a source has never loaded or its last refresh
+# failed, so a first-run fetch failure does not cost a full interval.
+BLOCKLIST_RETRY_INTERVAL = 600
+# Wall-time limit for downloading a single blocklist.
+BLOCKLIST_FETCH_TIMEOUT = 120
+# Reject responses larger than this; the real files are a few tens of MB and
+# the cap bounds memory on a hostile redirect or a runaway response.
+BLOCKLIST_MAX_BYTES = 64 * 1024 * 1024
+# A refreshed source that shrinks below this fraction of its previous entry
+# count is treated as a truncated/broken upstream and rejected outright.
+BLOCKLIST_MIN_REMAINING_RATIO = 0.5
+# Fraction of unparsable lines tolerated in an "ip"-format source before the
+# whole file is rejected (guards against format changes upstream).
+BLOCKLIST_MAX_INVALID_IP_RATIO = 0.05

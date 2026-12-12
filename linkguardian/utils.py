@@ -1,4 +1,7 @@
-from typing import List
+from typing import List, Tuple
+
+from .constants import IP_REGEX
+
 
 def read_hosts_file_domains(f) -> List[str]:
     """
@@ -46,3 +49,39 @@ def read_hosts_file_domains(f) -> List[str]:
         domains.extend(host_names)
 
     return domains
+
+
+def read_ip_file_ips(f) -> Tuple[List[str], int]:
+    """
+    Read a plain list containing one bare IP literal per line.
+
+    Unlike a hosts file there is no leading address; the first token of each
+    non-comment line is the entry itself.  Blank lines and comments are
+    skipped, inline comments are stripped.
+
+    Parameters
+    ----------
+    f
+        An open text file of bare IP literals
+
+    Returns
+    -------
+    Tuple[List[str], int]
+        The valid IP literals (in order) and the number of lines whose first
+        token was not a valid IP, so callers can sanity-check the result.
+    """
+    ips: List[str] = []
+    invalid = 0
+
+    for raw_line in f.readlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+
+        token = line.split()[0]
+        if IP_REGEX.fullmatch(token):
+            ips.append(token)
+        else:
+            invalid += 1
+
+    return ips, invalid

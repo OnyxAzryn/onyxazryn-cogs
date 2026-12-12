@@ -144,13 +144,28 @@ class FakeConfig:
         # group name -> {identifier path tuple -> stored value}
         self._custom: Dict[str, Dict[tuple, Any]] = {}
         self._custom_locks: Dict[tuple, asyncio.Lock] = {}
+        # Global-scope registration/store, mirroring the Config root group.
+        self._global_defaults: Dict[str, Any] = {}
+        self._global_store: Dict[str, Any] = {}
 
     @classmethod
     def get_conf(cls, cog=None, identifier=None, force_registration=False, **kwargs):
         return cls()
 
+    def __getattr__(self, key: str):
+        # The real BaseConfig exposes registered global keys directly on the
+        # object (``await config.some_key()``); mirror that here.  Only called
+        # on normal lookup misses, so regular methods are unaffected.
+        defaults = self.__dict__.get("_global_defaults", {})
+        if key.startswith("_") or key not in defaults:
+            raise AttributeError(key)
+        return _GlobalValue(self, key)
+
     def register_guild(self, **defaults: Any) -> None:
         self._defaults.update(copy.deepcopy(defaults))
+
+    def register_global(self, **defaults: Any) -> None:
+        self._global_defaults.update(copy.deepcopy(defaults))
 
     def init_custom(self, group_name: str, identifier_count: int) -> None:
         existing = self.custom_groups.setdefault(group_name, identifier_count)
@@ -196,6 +211,14 @@ class FakeConfig:
     def dump(self, guild_id: int, key: str) -> Any:
         """Return the raw stored value for ``key`` (or ``None`` if unset)."""
         return self._state_for(guild_id).store.get(key)
+
+    def preload_global(self, **values: Any) -> None:
+        """Write raw values into the global store without going through async."""
+        self._global_store.update(values)
+
+    def dump_global(self, key: str) -> Any:
+        """Return the raw stored global value for ``key`` (or ``None``)."""
+        return self._global_store.get(key)
 
 
 class _GuildState:
@@ -259,6 +282,26 @@ class _FakeValue:
 
     def get_lock(self) -> asyncio.Lock:
         return self._settings.lock_for(self._key)
+
+
+class _GlobalValue:
+    """Async value object for a key registered via ``register_global``."""
+
+    def __init__(self, config: "FakeConfig", key: str):
+        self._config = config
+        self._key = key
+
+    async def __call__(self) -> Any:
+        store = self._config._global_store
+        if self._key in store:
+            return copy.deepcopy(store[self._key])
+        return copy.deepcopy(self._config._global_defaults[self._key])
+
+    async def set(self, value: Any) -> None:
+        self._config._global_store[self._key] = value
+
+    async def clear(self) -> None:
+        self._config._global_store.pop(self._key, None)
 
 
 class FakeCustomValue:
@@ -378,6 +421,7 @@ def _passthrough_decorator_factory():
 
 checks_stub.admin = _passthrough_decorator_factory()
 checks_stub.admin_or_permissions = _passthrough_decorator_factory()
+checks_stub.is_owner = _passthrough_decorator_factory()
 checks_stub.mod = _passthrough_decorator_factory()
 checks_stub.mod_or_permissions = _passthrough_decorator_factory()
 checks_stub.check_cog_role_hierarchy = _passthrough_decorator_factory()
@@ -390,7 +434,14 @@ def bundled_data_path(cog) -> Path:
     return Path.cwd()
 
 
+def cog_data_path(cog) -> Path:
+    # Tests patch this to point at a temporary directory standing in for
+    # Red's per-instance JSON data directory.
+    return Path.cwd()
+
+
 data_manager_stub.bundled_data_path = bundled_data_path
+data_manager_stub.cog_data_path = cog_data_path
 
 modlog_stub = types.ModuleType("redbot.core.modlog")
 

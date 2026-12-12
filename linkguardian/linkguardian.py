@@ -5,6 +5,7 @@ The cog is assembled here from one-mixin-per-concern modules:
 
 - ``logging_setup``  – shared logger and action correlation IDs
 - ``url_tools``      – address extraction, expansion, trust-list lookup
+- ``blocklists``     – periodic refresh of the upstream denylists
 - ``security``       – SSRF guards and TLS certificate checks
 - ``stats``          – scan counters and per-guild link-hit tracking
 - ``virustotal``     – request budget, API access and verdict caching
@@ -20,25 +21,30 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import json
 import urllib.parse
 from collections import defaultdict, deque
 from datetime import UTC, datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import aiohttp
 import discord
-from redbot.core import Config, commands, data_manager
+from redbot.core import Config, commands
 
+from .blocklists import BlocklistsMixin
 from .commands_config import ConfigCommandsMixin
 from .commands_stats import StatsCommandsMixin
-from .constants import IDENTIFIER, IP_REGEX, JSONDict, VIRUS_TOTAL_API
+from .constants import (
+    BLOCKLIST_REFRESH_INTERVAL,
+    IDENTIFIER,
+    IP_REGEX,
+    JSONDict,
+    VIRUS_TOTAL_API,
+)
 from .logging_setup import _begin_action, log
 from .reporting import ReportingMixin
 from .security import SecurityMixin
 from .stats import StatsMixin
 from .url_tools import UrlToolsMixin
-from .utils import read_hosts_file_domains
 from .virustotal import VirusTotalMixin
 
 
@@ -50,6 +56,7 @@ class LinkGuardian(
     StatsMixin,
     SecurityMixin,
     UrlToolsMixin,
+    BlocklistsMixin,
     commands.Cog,
 ):
     """
@@ -84,6 +91,14 @@ class LinkGuardian(
             # Shape is documented in ``_default_scan_stats()``.
             scan_stats="",
         )
+        # Global (not per-guild) settings: the denylists apply to every guild,
+        # so they live at the Config root.  ``blocklists_meta`` is JSON-encoded
+        # per-source refresh bookkeeping (etag, last fetch, entry counts) –
+        # a dict default would register a Group, like ``scan_stats`` above.
+        self.config.register_global(
+            blocklist_refresh_interval=BLOCKLIST_REFRESH_INTERVAL,
+            blocklists_meta="",
+        )
         # Per-guild host hit maps (host -> {"count": int, "last_seen": unix
         # ts, "flagged": bool}).  One document per guild, kept in sync through
         # the in-memory flush buffer in ``_hits_pending`` – see
@@ -113,57 +128,40 @@ class LinkGuardian(
         self._hits_buffer_lock = asyncio.Lock()
         self._hits_flush_task: Optional[asyncio.Task] = None
 
+        # Blocklist refresh state: the lock serialises scheduled and manual
+        # refreshes; the loop task is started in ``cog_load``.
+        self._blocklist_lock = asyncio.Lock()
+        self._blocklist_refresh_task: Optional[asyncio.Task] = None
+
         # domain -> True (blocked) / False (trusted); blocked wins on conflicts.
         # Domains act as wildcards: an entry also covers every subdomain below it.
-        trusted, blocked = self._load_trust_lists()
-        blocked = {entry.lower() for entry in blocked}
-        self.seen_links: Dict[str, bool] = dict.fromkeys(
-            (entry.lower() for entry in trusted), False
-        )
-        self.seen_links.update(dict.fromkeys(blocked, True))
-        # Effective loaded entry counts; a domain on both lists counts once,
-        # as blocked, because ``seen_links`` is updated with the denylist last.
-        self._allow_count = sum(1 for verdict in self.seen_links.values() if not verdict)
-        self._deny_count = len(self.seen_links) - self._allow_count
+        # Trusted comes from the bundled JSON; blocked from the cached upstream
+        # snapshots in the cog data directory (see the ``blocklists`` mixin).
+        trusted, blocked, counts = self._read_trust_lists_sync()
+        self._rebuild_seen_links(trusted, blocked, counts)
 
         log.info("Loaded %d trusted domains and %d blocked domains!", len(trusted), len(blocked))
 
         log.info("LinkGuardian Cog has loaded.")
 
-    def _load_trust_lists(self) -> Tuple[List[str], List[str]]:
-        """Load the bundled JSON/hosts files containing trusted and blocked domains."""
-        bundled_path = data_manager.bundled_data_path(self)
-
-        try:
-            with open(bundled_path / "trusted_domains.json", encoding="utf-8") as f:
-                trusted = json.load(f).get("trusted_domains", [])
-        except Exception:
-            log.exception("Failed to load trusted_domains.json")
-            trusted = []
-
-        blocked: List[str] = []
-        for name in ("hosts.txt", "tif.txt", "ultimate.txt", "ips.txt"):
-            try:
-                with open(bundled_path / name, encoding="utf-8") as f:
-                    blocked.extend(read_hosts_file_domains(f))
-            except Exception:
-                log.exception("Failed to load blocklist %s", name)
-
-        return trusted, blocked
-
     async def cog_load(self) -> None:
-        """Start the link-hit flush loop."""
+        """Start the link-hit flush and blocklist refresh loops."""
         self._hits_flush_task = asyncio.create_task(self._hits_flush_loop())
+        # The loop refreshes whatever is stale (everything, on a first run)
+        # immediately in the background, so loading the cog never waits on a
+        # multi-megabyte download and scans run against the current lists.
+        self._blocklist_refresh_task = asyncio.create_task(self._blocklist_refresh_loop())
 
     async def cog_unload(self) -> None:
-        """Stop the flush loop, persist buffered hits and close the HTTP session."""
+        """Stop the background loops, persist buffered hits and close the HTTP session."""
         log.info("LinkGuardian Cog is unloading – closing HTTP session.")
-        task = self._hits_flush_task
-        self._hits_flush_task = None
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        for attr in ("_hits_flush_task", "_blocklist_refresh_task"):
+            task = getattr(self, attr)
+            setattr(self, attr, None)
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         try:
             await self._flush_all_pending_hits()
         except Exception:

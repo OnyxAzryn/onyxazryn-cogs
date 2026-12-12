@@ -20,7 +20,11 @@ from redbot.core import data_manager
 import linkguardian.linkguardian as lg
 
 # ---------------------------------------------------------------------------
-# Bundled-data fixture files (loaded by the cog constructor)
+# Data fixtures (loaded by the cog constructor)
+#
+# The allowlist is the only file bundled with the cog; the blocklists are
+# fetched at runtime into the cog data directory, so their fixtures live in a
+# ``blocklists/`` directory and ips.txt uses the upstream bare-IP format.
 # ---------------------------------------------------------------------------
 
 TRUSTED_DOMAINS = ["example.com", "github.com", "5.6.7.8"]
@@ -36,10 +40,17 @@ BLOCKED_IPS = ["1.2.3.4"]
 
 
 def write_data_files(directory: Path) -> None:
+    """Write the bundled (repo-tracked) data: only the curated allowlist."""
     (directory / "trusted_domains.json").write_text(
         json.dumps({"trusted_domains": TRUSTED_DOMAINS}), encoding="utf-8"
     )
-    (directory / "hosts.txt").write_text(
+
+
+def write_cached_blocklists(directory: Path) -> None:
+    """Write fetched-copy fixtures as the runtime cache layout in ``directory``."""
+    cache = directory / "blocklists"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "hosts.txt").write_text(
         "# a comment line\n"
         "0.0.0.0 evil.example\n"
         "0.0.0.0 sub.example.com # inline comment\n"
@@ -49,9 +60,9 @@ def write_data_files(directory: Path) -> None:
         "malformed-no-host\n",
         encoding="utf-8",
     )
-    (directory / "tif.txt").write_text("0.0.0.0 tif.example\n", encoding="utf-8")
-    (directory / "ultimate.txt").write_text("0.0.0.0 ultimate.example\n", encoding="utf-8")
-    (directory / "ips.txt").write_text("0.0.0.0 1.2.3.4\n", encoding="utf-8")
+    (cache / "tif.txt").write_text("0.0.0.0 tif.example\n", encoding="utf-8")
+    (cache / "ultimate.txt").write_text("0.0.0.0 ultimate.example\n", encoding="utf-8")
+    (cache / "ips.txt").write_text("# upstream bare-IP format\n1.2.3.4\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -168,19 +179,25 @@ class FakeResponse:
         json_data: Any = None,
         reason: str = "OK",
         json_error: Optional[Exception] = None,
+        body: bytes = b"",
+        headers: Optional[Dict[str, str]] = None,
     ):
         self.status = status
         self.reason = reason
-        self.headers: Dict[str, str] = {}
+        self.headers: Dict[str, str] = dict(headers or {})
         if location is not None:
             self.headers["Location"] = location
         self._json_data = json_data
         self._json_error = json_error
+        self._body = body
 
     async def json(self) -> Any:
         if self._json_error is not None:
             raise self._json_error
         return self._json_data
+
+    async def read(self) -> bytes:
+        return self._body
 
     async def __aenter__(self) -> "FakeResponse":
         return self
@@ -276,11 +293,19 @@ class CogTestCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.data_dir, True)
         write_data_files(self.data_dir)
 
-        patcher = mock.patch.object(
-            data_manager, "bundled_data_path", lambda cog: self.data_dir
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # Stand-in for Red's per-instance data directory; seeded with the
+        # fetched-blocklist fixtures so the cog starts with denylists loaded.
+        self.cog_data_dir = Path(tempfile.mkdtemp(prefix="lg-cogdata-"))
+        self.addCleanup(shutil.rmtree, self.cog_data_dir, True)
+        write_cached_blocklists(self.cog_data_dir)
+
+        for name, resolver in (
+            ("bundled_data_path", lambda cog: self.data_dir),
+            ("cog_data_path", lambda cog: self.cog_data_dir),
+        ):
+            patcher = mock.patch.object(data_manager, name, resolver)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
         self.bot = make_bot()
         self.cog = lg.LinkGuardian(self.bot)
@@ -302,6 +327,15 @@ class CogTestCase(unittest.TestCase):
 
     def dump(self, key: str) -> Any:
         return self.cog.config.dump(self.guild.id, key)
+
+    def preload_global(self, **values: Any) -> None:
+        self.cog.config.preload_global(**values)
+
+    def dump_global(self, key: str) -> Any:
+        return self.cog.config.dump_global(key)
+
+    def parse_dump_global(self, key: str) -> Any:
+        return json.loads(self.dump_global(key))
 
     # -- link-hit storage helpers ------------------------------------------
     def preload_hits(self, hits: Dict[str, Any]) -> None:

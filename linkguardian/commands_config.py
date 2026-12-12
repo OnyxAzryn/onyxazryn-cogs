@@ -3,11 +3,13 @@ status embed builder."""
 
 from __future__ import annotations
 
-from typing import Optional
+import time
+from typing import Optional, Union
 
 import discord
 from redbot.core import checks, commands
 
+from .constants import BLOCKLIST_SOURCES
 from .logging_setup import _begin_action, log
 
 
@@ -292,11 +294,104 @@ class ConfigCommandsMixin:
             await ctx.send("Failed to set the threshold – an unexpected error occurred.")
 
     # ----------------------------------------------------------------
+    #  Global blocklist commands
+    #
+    #  The upstream denylists are cog-wide, so these live outside the
+    #  per-guild ``linkguardian`` group, are owner-only and work in DMs.
+    # ----------------------------------------------------------------
+    @commands.group(name="linkguardian-blocklist", aliases=["lgbl"])
+    @checks.is_owner()
+    async def linkguardian_blocklists(self, ctx: commands.Context) -> None:
+        """Manage the upstream blocklists LinkGuardian fetches."""
+
+    @linkguardian_blocklists.command(name="status")
+    async def blocklist_status(self, ctx: commands.Context) -> None:
+        """Show the refresh schedule and per-source fetch state."""
+        _begin_action()
+        meta = await self._get_blocklist_meta()
+        interval = await self._blocklist_refresh_seconds()
+
+        embed = discord.Embed(title="LinkGuardian Blocklists", color=discord.Color.blue())
+        embed.add_field(
+            name="Refresh interval",
+            value=f"{interval / 3600:.1f}h (sources older than this are re-fetched)",
+            inline=False,
+        )
+        for name, source in BLOCKLIST_SOURCES.items():
+            entry = meta.get(name, {})
+            error = entry.get("error")
+            status = f"❌ last refresh failed: {error}" if error else "✅ OK"
+            embed.add_field(
+                name=name,
+                value=(
+                    f"{entry.get('entries', 0)} entries · fetched "
+                    f"{self._format_age(entry.get('fetched_at'))} · {status}"
+                ),
+                inline=False,
+            )
+        embed.add_field(
+            name="Active in memory",
+            value=f"Allowlist: {self._allow_count} · Denylist: {self._deny_count}",
+            inline=False,
+        )
+        embed.set_footer(text=f"Cache: {self._blocklist_cache_dir()}")
+        await ctx.send(embed=embed)
+
+    @linkguardian_blocklists.command(name="update")
+    async def blocklist_update(self, ctx: commands.Context) -> None:
+        """Force an immediate refresh of every upstream blocklist."""
+        _begin_action()
+        await ctx.send("Refreshing upstream blocklists…")
+        results = await self._refresh_blocklists(list(BLOCKLIST_SOURCES))
+        labels = {
+            "updated": "updated",
+            "unchanged": "unchanged (upstream 304)",
+            "failed": "failed – previous copy kept",
+        }
+        lines = [f"- `{name}`: {labels.get(status, status)}" for name, status in results.items()]
+        await ctx.send(
+            f"Blocklist refresh complete – {self._deny_count} denylist entries active.\n"
+            + "\n".join(lines)
+        )
+        log.info("Blocklists manually refreshed by %s: %s", ctx.author, results)
+
+    @linkguardian_blocklists.command(name="interval")
+    async def blocklist_interval(
+        self, ctx: commands.Context, hours: Optional[int] = None
+    ) -> None:
+        """Show or set how often the blocklists are refreshed (1–168 hours)."""
+        _begin_action()
+        if hours is None:
+            interval = await self._blocklist_refresh_seconds()
+            await ctx.send(f"Blocklists refresh every {interval / 3600:.1f} hours.")
+            return
+        if not 1 <= hours <= 168:
+            await ctx.send("Please provide a whole number of hours between 1 and 168.")
+            return
+        await self.config.blocklist_refresh_interval.set(hours * 3600)
+        await ctx.send(f"Blocklists will now refresh every {hours} hour(s).")
+        log.info("Blocklist refresh interval set to %s h by %s", hours, ctx.author)
+
+    # ----------------------------------------------------------------
     #  Status embed builder
     # ----------------------------------------------------------------
     @staticmethod
     def _status_text(value: bool) -> str:
         return "✅ Enabled" if value else "❌ Disabled"
+
+    @staticmethod
+    def _format_age(value: Optional[Union[int, float]]) -> str:
+        """Humanised ``x ago`` for a unix timestamp (``never`` when unset)."""
+        if not isinstance(value, (int, float)):
+            return "never"
+        secs = max(0, int(time.time() - value))
+        days, rem = divmod(secs, 86400)
+        hours, rem = divmod(rem, 3600)
+        if days:
+            return f"{days}d {hours}h ago"
+        if hours:
+            return f"{hours}h {rem // 60}m ago"
+        return f"{rem // 60}m ago"
 
     async def _get_status_embed(self, guild: discord.Guild) -> discord.Embed:
         """Collect configuration and runtime data and return a nicely formatted embed."""
