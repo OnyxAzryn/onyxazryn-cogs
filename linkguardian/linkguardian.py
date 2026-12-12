@@ -133,6 +133,7 @@ class LinkGuardian(commands.Cog):
         )
 
         # Runtime state
+        self._started_at = datetime.now(UTC)
         self._rate_tracker: defaultdict[int, deque[float]] = defaultdict(deque)
         self._http: aiohttp.ClientSession = aiohttp.ClientSession()
         # shortened URL -> (final URL, expiry)
@@ -146,6 +147,10 @@ class LinkGuardian(commands.Cog):
             (entry.lower() for entry in trusted), False
         )
         self.seen_links.update(dict.fromkeys(blocked, True))
+        # Effective loaded entry counts; a domain on both lists counts once,
+        # as blocked, because ``seen_links`` is updated with the denylist last.
+        self._allow_count = sum(1 for verdict in self.seen_links.values() if not verdict)
+        self._deny_count = len(self.seen_links) - self._allow_count
 
         log.info("Loaded %d trusted domains and %d blocked domains!", len(trusted), len(blocked))
 
@@ -420,6 +425,44 @@ class LinkGuardian(commands.Cog):
                 return True
         return False
 
+    def _unknown_seen_hosts(self, link_hits: JSONDict) -> List[Tuple[str, JSONDict]]:
+        """
+        Tracked hosts that match no allowlist, denylist or shortener entry.
+
+        These are the hosts VirusTotal had to judge because no bundled list
+        covered them.  Ordered by hit count, most-hit first.
+        """
+        unknown = []
+        for host, entry in link_hits.items():
+            if self._lookup_trust_list(host) is None and not self._is_shortener(host):
+                unknown.append((host, entry if isinstance(entry, dict) else {}))
+        unknown.sort(
+            key=lambda kv: (kv[1].get("count", 0), kv[1].get("last_seen", 0)), reverse=True
+        )
+        return unknown
+
+    @staticmethod
+    def _format_hit_line(idx: int, host: str, entry: JSONDict) -> str:
+        """Render one ranked host row for the ``top``/``unknown`` listings."""
+        count = entry.get("count", 0)
+        hits = f"{count} hit" if count == 1 else f"{count} hits"
+        last_seen = entry.get("last_seen")
+        recent = f" · last seen <t:{int(last_seen)}:R>" if last_seen else ""
+        flagged = " · ⚠️ flagged" if entry.get("flagged") else ""
+        return f"**{idx}.** `{host}` — {hits}{recent}{flagged}"
+
+    def _uptime_text(self) -> str:
+        """Human-readable uptime of the current cog load (last restart)."""
+        total = int((datetime.now(UTC) - self._started_at).total_seconds())
+        days, rem = divmod(total, 86400)
+        hours, rem = divmod(rem, 3600)
+        minutes, seconds = divmod(rem, 60)
+        if days:
+            return f"{days}d {hours}h {minutes}m"
+        if hours:
+            return f"{hours}h {minutes}m"
+        return f"{minutes}m {seconds}s"
+
     async def _expand_url(self, url: str) -> str:
         """
         Follow redirects manually and return the final URL.
@@ -611,14 +654,10 @@ class LinkGuardian(commands.Cog):
             reverse=True,
         )[:limit]
 
-        lines = []
-        for idx, (host, entry) in enumerate(ranked, start=1):
-            count = entry.get("count", 0)
-            hits = f"{count} hit" if count == 1 else f"{count} hits"
-            last_seen = entry.get("last_seen")
-            recent = f" · last seen <t:{int(last_seen)}:R>" if last_seen else ""
-            flagged = " · ⚠️ flagged" if entry.get("flagged") else ""
-            lines.append(f"**{idx}.** `{host}` — {hits}{recent}{flagged}")
+        lines = [
+            self._format_hit_line(idx, host, entry)
+            for idx, (host, entry) in enumerate(ranked, start=1)
+        ]
 
         total_hits = sum(entry.get("count", 0) for entry in stats.values())
         embed = discord.Embed(
@@ -703,7 +742,60 @@ class LinkGuardian(commands.Cog):
             inline=False,
         )
         embed.add_field(name="Flagged hosts", value=str(flagged), inline=True)
-        embed.set_footer(text="Reset with [p]linkguardian stats reset")
+        embed.add_field(
+            name="Loaded lists",
+            value=(
+                f"Allowlist: {self._allow_count}\n"
+                f"Denylist: {self._deny_count}\n"
+                f"Shorteners: {len(self._shortener_domains)}"
+            ),
+            inline=True,
+        )
+        embed.add_field(name="Uptime", value=self._uptime_text(), inline=True)
+        embed.add_field(
+            name="Seen off-list hosts",
+            value=str(len(self._unknown_seen_hosts(link_hits))),
+            inline=True,
+        )
+        embed.set_footer(
+            text="Reset with [p]linkguardian stats reset · "
+            "list seen hosts with [p]linkguardian stats unknown"
+        )
+        await ctx.send(embed=embed)
+
+    @linkguardian_stats.command(name="unknown")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def linkguardian_stats_unknown(self, ctx: commands.Context, limit: int = 15) -> None:
+        """
+        List seen hosts that appear on no allowlist, denylist or shortener list.
+
+        These are the hosts VirusTotal had to judge because none of the
+        bundled lists covered them.  ``limit`` is between 1 and 25.
+        """
+        _begin_action()
+        limit = max(1, min(limit, 25))
+        link_hits = self._parse_link_hits(await self.config.guild(ctx.guild).link_hits())
+        unknown = self._unknown_seen_hosts(link_hits)
+        if not unknown:
+            await ctx.send("Every tracked host matches a bundled list.")
+            return
+
+        lines = [
+            self._format_hit_line(idx, host, entry)
+            for idx, (host, entry) in enumerate(unknown[:limit], start=1)
+        ]
+        embed = discord.Embed(
+            title=f"Seen off-list hosts ({len(unknown)})",
+            description="\n".join(lines),
+            color=discord.Color.orange(),
+        )
+        embed.set_footer(
+            text=(
+                f"Showing {min(limit, len(unknown))} of {len(unknown)} · checked against "
+                f"{self._allow_count} allowlist, {self._deny_count} denylist and "
+                f"{len(self._shortener_domains)} shortener entries"
+            )
+        )
         await ctx.send(embed=embed)
 
     @linkguardian_stats.command(name="reset")
