@@ -77,8 +77,14 @@ class HandleBadLinkTests(CogTestCase):
         self.call(malicious=0, suspicious=2)
         self.apply_punishment.assert_awaited_once()
 
-    def test_no_punishment_when_suspicious_at_threshold(self):
-        self.preload(threshold=1)
+    def test_punishment_applied_when_suspicious_at_threshold(self):
+        self.preload(threshold=2)
+        self.call(malicious=0, suspicious=2)
+        self.apply_punishment.assert_awaited_once()
+        self.member.send.assert_awaited_once()
+
+    def test_no_punishment_when_suspicious_below_threshold(self):
+        self.preload(threshold=2)
         self.call(malicious=0, suspicious=1)
         self.apply_punishment.assert_not_awaited()
         self.member.send.assert_awaited_once()

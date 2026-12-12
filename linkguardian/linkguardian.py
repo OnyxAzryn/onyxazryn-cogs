@@ -1768,7 +1768,7 @@ class LinkGuardian(commands.Cog):
         )
         embed.set_footer(text=f"Total Scanners: {total_scanners}")
 
-        if num_malicious >= 1 or num_suspicious > cfg["threshold"]:
+        if num_malicious >= 1 or num_suspicious >= cfg["threshold"]:
             log.info(
                 "Punishment threshold met in guild %s – applying '%s' punishment to %s (%s).",
                 guild.id,
