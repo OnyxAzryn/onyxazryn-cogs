@@ -126,6 +126,10 @@ class LinkGuardian(commands.Cog):
             # payload is kept as a string and parsed in code.  Mutations are
             # guarded with ``get_lock()`` since Config has no atomic apply.
             link_hits="",
+            # Aggregate scan counters for the ``stats`` command, JSON-encoded
+            # as a string for the same reasons as ``link_hits``.  Shape is
+            # documented in ``_default_scan_stats()``.
+            scan_stats="",
         )
 
         # Runtime state
@@ -291,6 +295,80 @@ class LinkGuardian(commands.Cog):
             return parsed if isinstance(parsed, dict) else {}
         return {}
 
+    @staticmethod
+    def _default_scan_stats() -> JSONDict:
+        """Fresh aggregate counter set used as the parse default."""
+        return {
+            "since": int(time.time()),
+            "messages_scanned": 0,
+            "links_scanned": 0,
+            "links_expanded": 0,
+            "threats_found": 0,
+            "actions_taken": 0,
+            "block_reasons": {"denylist": 0, "tls": 0, "virustotal": 0},
+            "punishments": {"ban": 0, "jail": 0, "warn": 0},
+        }
+
+    def _parse_scan_stats(self, raw: Any) -> JSONDict:
+        """Decode the stored ``scan_stats`` payload, tolerating missing/odd keys."""
+        stats = self._default_scan_stats()
+        source: JSONDict = {}
+        if isinstance(raw, dict):
+            source = raw
+        elif isinstance(raw, str) and raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                source = parsed
+        numeric_keys = (
+            "since",
+            "messages_scanned",
+            "links_scanned",
+            "links_expanded",
+            "threats_found",
+            "actions_taken",
+        )
+        for key in numeric_keys:
+            value = source.get(key)
+            if isinstance(value, int):
+                stats[key] = value
+        for group in ("block_reasons", "punishments"):
+            values = source.get(group)
+            if isinstance(values, dict):
+                for label, count in values.items():
+                    if isinstance(count, int):
+                        stats[group][label] = count
+        return stats
+
+    async def _bump_stats(
+        self,
+        guild: discord.Guild,
+        counters: Optional[Dict[str, int]] = None,
+        block_reason: Optional[str] = None,
+        punishment: Optional[str] = None,
+    ) -> None:
+        """
+        Add to the guild's aggregate scan counters.
+
+        Takes only the ``scan_stats`` lock and releases it before returning,
+        so it is never nested with the ``link_hits`` lock taken elsewhere.
+        """
+        value = self.config.guild(guild).scan_stats
+        async with value.get_lock():
+            stats = self._parse_scan_stats(await value())
+            for key, amount in (counters or {}).items():
+                stats[key] = stats.get(key, 0) + amount
+            if block_reason:
+                reasons = stats["block_reasons"]
+                reasons[block_reason] = reasons.get(block_reason, 0) + 1
+            if punishment:
+                punishments = stats["punishments"]
+                punishments[punishment] = punishments.get(punishment, 0) + 1
+            await value.set(json.dumps(stats))
+        log.debug("Updated scan stats for guild %s: %s", guild.id, stats)
+
     async def _record_links(self, guild: discord.Guild, addresses: set[str]) -> None:
         """Increment per-guild hit counters for every host found in a message."""
         now = int(time.time())
@@ -316,6 +394,9 @@ class LinkGuardian(commands.Cog):
                     "Trimmed link stats for guild %s to %d hosts.", guild.id, MAX_TRACKED_LINKS
                 )
             await value.set(json.dumps(stats))
+        await self._bump_stats(
+            guild, {"messages_scanned": 1, "links_scanned": len(addresses)}
+        )
         log.debug(
             "Recorded link hits for hosts %s in guild %s", sorted(map(self._host_of, addresses)), guild.id
         )
@@ -559,6 +640,83 @@ class LinkGuardian(commands.Cog):
             "LinkGuardian link statistics cleared by %s in guild %s", ctx.author, ctx.guild.id
         )
 
+    @linkguardian.group(name="stats", invoke_without_command=True)
+    @checks.admin_or_permissions(manage_guild=True)
+    async def linkguardian_stats(self, ctx: commands.Context) -> None:
+        """
+        Show descriptive scan statistics for this server.
+
+        Covers everything LinkGuardian has seen while link tracking was
+        enabled: messages and links scanned, shortened links expanded, threats
+        found, how they were caught and how senders were punished.
+        """
+        _begin_action()
+        guild_cfg = self.config.guild(ctx.guild)
+        raw = await guild_cfg.scan_stats()
+        if not raw:
+            await ctx.send("No LinkGuardian statistics have been recorded yet.")
+            return
+
+        stats = self._parse_scan_stats(raw)
+        link_hits = self._parse_link_hits(await guild_cfg.link_hits())
+        flagged = sum(
+            1
+            for entry in link_hits.values()
+            if isinstance(entry, dict) and entry.get("flagged")
+        )
+
+        scanned = stats["links_scanned"]
+        threats = stats["threats_found"]
+        rate = f"{threats / scanned * 100:.1f}%" if scanned else "0%"
+        reasons = stats["block_reasons"]
+        punishments = stats["punishments"]
+
+        embed = discord.Embed(
+            title="LinkGuardian Statistics",
+            color=discord.Color.blue(),
+            timestamp=datetime.now(UTC),
+        )
+        embed.add_field(name="Tracking since", value=f"<t:{stats['since']}:R>", inline=True)
+        embed.add_field(
+            name="Messages scanned", value=str(stats["messages_scanned"]), inline=True
+        )
+        embed.add_field(name="Links scanned", value=str(scanned), inline=True)
+        embed.add_field(name="Links expanded", value=str(stats["links_expanded"]), inline=True)
+        embed.add_field(name="Threats found", value=str(threats), inline=True)
+        embed.add_field(name="Threat rate", value=rate, inline=True)
+        embed.add_field(
+            name="Blocked by",
+            value=(
+                f"Denylist: {reasons.get('denylist', 0)}\n"
+                f"TLS failures: {reasons.get('tls', 0)}\n"
+                f"VirusTotal: {reasons.get('virustotal', 0)}"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Punishments applied",
+            value=(
+                f"Bans: {punishments.get('ban', 0)}\n"
+                f"Jails: {punishments.get('jail', 0)}\n"
+                f"Warnings: {punishments.get('warn', 0)}"
+            ),
+            inline=False,
+        )
+        embed.add_field(name="Flagged hosts", value=str(flagged), inline=True)
+        embed.set_footer(text="Reset with [p]linkguardian stats reset")
+        await ctx.send(embed=embed)
+
+    @linkguardian_stats.command(name="reset")
+    @checks.admin_or_permissions(manage_guild=True)
+    async def linkguardian_stats_reset(self, ctx: commands.Context) -> None:
+        """Reset the scan statistics for this server."""
+        _begin_action()
+        await self.config.guild(ctx.guild).scan_stats.clear()
+        await ctx.send("LinkGuardian scan statistics have been reset.")
+        log.info(
+            "LinkGuardian scan statistics reset by %s in guild %s", ctx.author, ctx.guild.id
+        )
+
     @linkguardian.group(name="set")
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_setgroup(self, ctx: commands.Context) -> None:
@@ -633,12 +791,13 @@ class LinkGuardian(commands.Cog):
     @linkguardian_setgroup.command(name="tracking")
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_tracking(self, ctx: commands.Context) -> None:
-        """Enable/Disable tracking link hits per server for the ``top`` command."""
+        """Enable/Disable per-server tracking used by the ``top`` and ``stats`` commands."""
         _begin_action()
         track = await self._toggle_flag(ctx.guild, "track_links")
         await ctx.send(
             "LinkGuardian "
-            f"{'will' if track else 'will not'} track link hits for `[p]linkguardian top`."
+            f"{'will' if track else 'will not'} track link hits and scan statistics "
+            "for `[p]linkguardian top` and `[p]linkguardian stats`."
         )
         log.info(
             "LinkGuardian link tracking %s by %s in guild %s",
@@ -1140,13 +1299,24 @@ class LinkGuardian(commands.Cog):
                 if known is not None and known[1]:
                     log.info("%s matches denylisted %s, blocking...", host, known[0])
                     await self.handle_bad_link(
-                        guild, message, 1, 0, 1, host, ["Denylist"], [], forwarded=via_forward
+                        guild,
+                        message,
+                        1,
+                        0,
+                        1,
+                        host,
+                        ["Denylist"],
+                        [],
+                        forwarded=via_forward,
+                        block_reason="denylist",
                     )
                     continue
                 if cfg["expand_links"]:
                     expanded = await self._expand_url(raw)
                     await self._debug(guild, f"Expanded {raw} -> {expanded}")
                     raw = expanded
+                    if cfg["track_links"]:
+                        await self._bump_stats(guild, {"links_expanded": 1})
                 else:
                     log.debug("Link expansion disabled for guild %s – checking short URL as-is.", guild.id)
 
@@ -1189,7 +1359,16 @@ class LinkGuardian(commands.Cog):
             if is_blocked:
                 log.info("%s matches denylisted %s, blocking...", host, matched_entry)
                 await self.handle_bad_link(
-                    guild, message, 1, 0, 1, host, ["Denylist"], [], forwarded=forwarded
+                    guild,
+                    message,
+                    1,
+                    0,
+                    1,
+                    host,
+                    ["Denylist"],
+                    [],
+                    forwarded=forwarded,
+                    block_reason="denylist",
                 )
             else:
                 log.info("%s matches allowlisted %s, allowing...", host, matched_entry)
@@ -1212,6 +1391,7 @@ class LinkGuardian(commands.Cog):
                     [f"TLS: {tls_issue}"],
                     [],
                     forwarded=forwarded,
+                    block_reason="tls",
                 )
                 return True
 
@@ -1315,8 +1495,14 @@ class LinkGuardian(commands.Cog):
         malicious_engines: List[str],
         suspicious_engines: List[str],
         forwarded: bool = False,
+        block_reason: str = "virustotal",
     ) -> None:
-        """Create the report embed, apply punishment and notify the user/reports channel."""
+        """
+        Create the report embed, apply punishment and notify the user/reports channel.
+
+        ``block_reason`` categorises the detection for the aggregate stats and
+        is one of ``denylist``, ``tls`` or ``virustotal``.
+        """
         member = message.author
         log.info(
             "Bad link tripped in guild %s: user=%s (%s) link=%s "
@@ -1332,6 +1518,8 @@ class LinkGuardian(commands.Cog):
         )
         cfg = await self.config.guild(guild).all()
         await self._mark_flagged(guild, link)
+        if cfg["track_links"]:
+            await self._bump_stats(guild, {"threats_found": 1}, block_reason=block_reason)
 
         title, description = await self.determine_mal_sus(
             num_malicious, num_suspicious, total_scanners
@@ -1390,6 +1578,10 @@ class LinkGuardian(commands.Cog):
         """Ban, role-jail or merely warn the member, then delete the offending message."""
         guild = message.guild
         member = message.author
+
+        if cfg["track_links"]:
+            punishment = {"ban": "ban", "punish": "jail"}.get(cfg["punishment_action"], "warn")
+            await self._bump_stats(guild, {"actions_taken": 1}, punishment=punishment)
 
         if cfg["punishment_action"] == "ban":
             await self._log_to_modlog(
