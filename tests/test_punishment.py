@@ -40,7 +40,8 @@ class HandleBadLinkTests(CogTestCase):
 
     def test_marks_flagged_and_counts_threat(self):
         self.call(block_reason="denylist")
-        entry = self.parse_dump("link_hits")["evil.example"]
+        self.flush_hits()
+        entry = self.hits_storage()["evil.example"]
         self.assertTrue(entry["flagged"])
         stats = self.parse_dump("scan_stats")
         self.assertEqual(stats["threats_found"], 1)

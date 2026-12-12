@@ -140,6 +140,10 @@ class FakeConfig:
     def __init__(self) -> None:
         self._defaults: Dict[str, Any] = {}
         self._guilds: Dict[int, "_GuildState"] = {}
+        self.custom_groups: Dict[str, int] = {}
+        # group name -> {identifier path tuple -> stored value}
+        self._custom: Dict[str, Dict[tuple, Any]] = {}
+        self._custom_locks: Dict[tuple, asyncio.Lock] = {}
 
     @classmethod
     def get_conf(cls, cog=None, identifier=None, force_registration=False, **kwargs):
@@ -147,6 +151,22 @@ class FakeConfig:
 
     def register_guild(self, **defaults: Any) -> None:
         self._defaults.update(copy.deepcopy(defaults))
+
+    def init_custom(self, group_name: str, identifier_count: int) -> None:
+        existing = self.custom_groups.setdefault(group_name, identifier_count)
+        if existing != identifier_count:
+            raise ValueError(
+                f"Cannot change identifier count of already registered group: {group_name}"
+            )
+
+    def custom(self, group_name: str, *identifiers: Any) -> "FakeCustomValue":
+        if group_name not in self.custom_groups:
+            raise ValueError(f"Group identifier not initialized: {group_name}")
+        if len(identifiers) != self.custom_groups[group_name]:
+            raise ValueError(f"Wrong identifier count for custom group: {group_name}")
+        path = tuple(map(str, identifiers))
+        store = self._custom.setdefault(group_name, {})
+        return FakeCustomValue(store, path, self._custom_locks, (group_name, *path))
 
     def _state_for(self, guild_id: int) -> "_GuildState":
         return self._guilds.setdefault(int(guild_id), _GuildState())
@@ -161,9 +181,10 @@ class FakeConfig:
         out: Dict[int, Dict[str, Any]] = {}
         for guild_id, state in self._guilds.items():
             merged = {key: copy.deepcopy(value) for key, value in self._defaults.items()}
+            # Raw stored keys surface as well, even when unregistered, just
+            # like the real Config merges stored data over defaults.
             for key, value in state.store.items():
-                if key in self._defaults:
-                    merged[key] = copy.deepcopy(value)
+                merged[key] = copy.deepcopy(value)
             out[guild_id] = merged
         return out
 
@@ -209,6 +230,9 @@ class FakeGuildSettings:
     def clear_all(self) -> None:
         self._state.store.clear()
 
+    async def clear_raw(self, *nested_path: Any) -> None:
+        self._state.store.pop(str(nested_path[0]), None)
+
     def lock_for(self, key: str) -> asyncio.Lock:
         return self._state.locks.setdefault(key, asyncio.Lock())
 
@@ -235,6 +259,50 @@ class _FakeValue:
 
     def get_lock(self) -> asyncio.Lock:
         return self._settings.lock_for(self._key)
+
+
+class FakeCustomValue:
+    """Stand-in for the ``Group`` returned by ``Config.custom(...)``.
+
+    Values live in the owning ``FakeConfig._custom`` store keyed by the
+    identifier path, so the storage layer matches how the real custom group
+    documents are isolated from the guild settings document.
+    """
+
+    def __init__(
+        self,
+        store: Dict[tuple, Any],
+        path: tuple,
+        locks: Dict[tuple, asyncio.Lock],
+        lock_key: tuple,
+    ):
+        self._store = store
+        self._path = path
+        self._locks = locks
+        self._lock_key = lock_key
+
+    async def __call__(self) -> Any:
+        return copy.deepcopy(self._store.get(self._path))
+
+    async def all(self) -> Any:
+        return await self()
+
+    async def set(self, value: Any) -> None:
+        if not isinstance(value, dict):
+            raise ValueError("You may only set the value of a group to be a dict.")
+        self._store[self._path] = copy.deepcopy(value)
+
+    async def clear(self) -> None:
+        self._store.pop(self._path, None)
+
+    def get_lock(self) -> asyncio.Lock:
+        # Locks are kept per FakeConfig instance: tests run each case in a
+        # fresh event loop, and a lock bound to a closed loop is unusable.
+        return self._locks.setdefault(self._lock_key, asyncio.Lock())
+
+    def peek(self) -> Any:
+        """Synchronous raw storage view for tests (deep copy or ``None``)."""
+        return copy.deepcopy(self._store.get(self._path))
 
 
 commands_stub = types.ModuleType("redbot.core.commands")

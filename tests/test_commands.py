@@ -49,8 +49,10 @@ class EnableAndResetTests(CogTestCase):
 
     def test_reset_clears_store(self):
         self.preload(enabled=True, threshold=7)
+        self.preload_hits({"a.example": {"count": 1, "last_seen": 1}})
         self.run_async(self.cog.reset_settings(self.ctx))
         self.assertIsNone(self.dump("enabled"))
+        self.assertEqual(self.hits_storage(), {})
         self.assertIn("reset to default", self.ctx.send.await_args.args[0])
 
 
@@ -160,14 +162,12 @@ class TopCommandTests(CogTestCase):
         )
 
     def test_ranking_and_footer(self):
-        self.preload(
-            link_hits=json.dumps(
-                {
-                    "a.example": {"count": 5, "last_seen": 123},
-                    "b.example": {"count": 2, "last_seen": 120},
-                    "c.example": {"count": 9, "last_seen": 110},
-                }
-            )
+        self.preload_hits(
+            {
+                "a.example": {"count": 5, "last_seen": 123},
+                "b.example": {"count": 2, "last_seen": 120},
+                "c.example": {"count": 9, "last_seen": 110},
+            }
         )
         self.run_async(self.cog.linkguardian_top(self.ctx))
         embed = self.sent_embed(self.ctx.send)
@@ -179,13 +179,8 @@ class TopCommandTests(CogTestCase):
         self.assertEqual(embed.footer["text"], "3 hosts tracked · 16 total hits")
 
     def test_limit_applied(self):
-        self.preload(
-            link_hits=json.dumps(
-                {
-                    f"h{i}.example": {"count": i, "last_seen": i}
-                    for i in range(1, 6)
-                }
-            )
+        self.preload_hits(
+            {f"h{i}.example": {"count": i, "last_seen": i} for i in range(1, 6)}
         )
         self.run_async(self.cog.linkguardian_top(self.ctx, 2))
         embed = self.sent_embed(self.ctx.send)
@@ -193,14 +188,27 @@ class TopCommandTests(CogTestCase):
         self.assertEqual(len(embed.description.split("\n")), 2)
 
     def test_limit_clamped_to_one(self):
-        self.preload(link_hits=json.dumps({"a.example": {"count": 1, "last_seen": 1}}))
+        self.preload_hits({"a.example": {"count": 1, "last_seen": 1}})
         self.run_async(self.cog.linkguardian_top(self.ctx, 0))
         self.assertEqual(self.sent_embed(self.ctx.send).title, "Top 1 link hits")
 
+    def test_top_reflects_buffered_hits(self):
+        self.preload_hits({"stored.example": {"count": 1, "last_seen": 1}})
+        self.run_async(
+            self.cog._record_links(self.guild, {"stored.example", "pending.example"})
+        )
+        self.run_async(self.cog.linkguardian_top(self.ctx))
+        embed = self.sent_embed(self.ctx.send)
+        # 2 stored+buffered for stored.example outranks the pending single hit.
+        self.assertIn("stored.example", embed.description.splitlines()[0])
+        self.assertIn("pending.example", embed.description)
+
     def test_clear(self):
-        self.preload(link_hits=json.dumps({"a.example": {"count": 1, "last_seen": 1}}))
+        self.preload_hits({"a.example": {"count": 1, "last_seen": 1}})
+        self.run_async(self.cog._record_links(self.guild, {"buffered.example"}))
         self.run_async(self.cog.linkguardian_top_clear(self.ctx))
-        self.assertIsNone(self.dump("link_hits"))
+        self.assertEqual(self.hits_storage(), {})
+        self.assertEqual(self.pending_hits(), {})
         self.assertIn("cleared", self.ctx.send.await_args.args[0])
 
 
@@ -226,12 +234,12 @@ class StatsCommandTests(CogTestCase):
                     "punishments": {"ban": 1, "jail": 0, "warn": 1},
                 }
             ),
-            link_hits=json.dumps(
-                {
-                    "flagged.example": {"count": 2, "last_seen": 5, "flagged": True},
-                    "ok.example": {"count": 1, "last_seen": 4},
-                }
-            ),
+        )
+        self.preload_hits(
+            {
+                "flagged.example": {"count": 2, "last_seen": 5, "flagged": True},
+                "ok.example": {"count": 1, "last_seen": 4},
+            }
         )
         self.run_async(self.cog.linkguardian_stats(self.ctx))
         embed = self.sent_embed(self.ctx.send)
@@ -246,14 +254,12 @@ class StatsCommandTests(CogTestCase):
         self.assertIn("VirusTotal: 1", blocked_by)
 
     def test_unknown_lists_only_off_list_hosts(self):
-        self.preload(
-            link_hits=json.dumps(
-                {
-                    "example.com": {"count": 1, "last_seen": 1},
-                    "bit.ly": {"count": 9, "last_seen": 9},
-                    "random.example.org": {"count": 3, "last_seen": 2},
-                }
-            )
+        self.preload_hits(
+            {
+                "example.com": {"count": 1, "last_seen": 1},
+                "bit.ly": {"count": 9, "last_seen": 9},
+                "random.example.org": {"count": 3, "last_seen": 2},
+            }
         )
         self.run_async(self.cog.linkguardian_stats_unknown(self.ctx))
         embed = self.sent_embed(self.ctx.send)
@@ -262,7 +268,7 @@ class StatsCommandTests(CogTestCase):
         self.assertNotIn("bit.ly", embed.description)
 
     def test_unknown_all_known(self):
-        self.preload(link_hits=json.dumps({"example.com": {"count": 1, "last_seen": 1}}))
+        self.preload_hits({"example.com": {"count": 1, "last_seen": 1}})
         self.run_async(self.cog.linkguardian_stats_unknown(self.ctx))
         self.assertEqual(
             self.ctx.send.await_args.args[0],
@@ -307,8 +313,8 @@ class StatusEmbedTests(CogTestCase):
             punishment_channel=8,
             report_channel=8,
             excluded_roles=[5],
-            link_hits=json.dumps({"a.example": {"count": 1, "last_seen": 1}}),
         )
+        self.preload_hits({"a.example": {"count": 1, "last_seen": 1}})
 
         self.run_async(self.cog.linkguardian_status(self.ctx))
         embed = self.sent_embed(self.ctx.send)
@@ -344,19 +350,51 @@ class ListenerTests(CogTestCase):
 
 
 class LifecycleTests(CogTestCase):
-    def test_cog_load_migrates_legacy_dict_link_hits(self):
+    def test_migrates_legacy_dict_link_hits(self):
         legacy = {"evil.example": {"count": 1, "last_seen": 5}}
         self.preload(link_hits=legacy)
-        self.run_async(self.cog.cog_load())
-        raw = self.dump("link_hits")
-        self.assertIsInstance(raw, str)
-        self.assertEqual(json.loads(raw), legacy)
+        self.run_async(self.cog._migrate_legacy_link_hits())
+        self.assertEqual(self.hits_storage(), legacy)
+        self.assertIsNone(self.dump("link_hits"))
 
-    def test_cog_load_leaves_modern_payload_alone(self):
-        modern = json.dumps({"evil.example": {"count": 1}})
-        self.preload(link_hits=modern)
-        self.run_async(self.cog.cog_load())
-        self.assertEqual(self.dump("link_hits"), modern)
+    def test_migrates_legacy_json_string_link_hits(self):
+        legacy = {"evil.example": {"count": 3, "last_seen": 5}}
+        self.preload(link_hits=json.dumps(legacy))
+        self.run_async(self.cog._migrate_legacy_link_hits())
+        self.assertEqual(self.hits_storage(), legacy)
+        self.assertIsNone(self.dump("link_hits"))
+
+    def test_migration_keeps_fresh_custom_entries(self):
+        self.preload_hits({"x.example": {"count": 9, "last_seen": 9}})
+        self.preload(
+            link_hits={"x.example": {"count": 1}, "y.example": {"count": 2, "last_seen": 1}}
+        )
+        self.run_async(self.cog._migrate_legacy_link_hits())
+        hits = self.hits_storage()
+        self.assertEqual(hits["x.example"]["count"], 9)
+        self.assertEqual(hits["y.example"]["count"], 2)
+
+    def test_migration_drops_malformed_legacy_value(self):
+        self.preload(link_hits="not json")
+        self.run_async(self.cog._migrate_legacy_link_hits())
+        self.assertIsNone(self.dump("link_hits"))
+        self.assertEqual(self.hits_storage(), {})
+
+    def test_cog_load_schedules_flush_loop(self):
+        async def scenario():
+            await self.cog.cog_load()
+            self.assertIsNotNone(self.cog._hits_flush_task)
+            await self.cog.cog_unload()
+            self.assertIsNone(self.cog._hits_flush_task)
+
+        self.run_async(scenario())
+
+    def test_unload_flushes_pending_hits(self):
+        self.run_async(self.cog._record_links(self.guild, {"a.example"}))
+        self.assertEqual(self.hits_storage(), {})  # buffered, not persisted yet
+        self.run_async(self.cog.cog_unload())
+        self.assertEqual(self.pending_hits(), {})
+        self.assertIn("a.example", self.hits_storage())
 
     def test_cog_unload_closes_session(self):
         close = mock.AsyncMock()

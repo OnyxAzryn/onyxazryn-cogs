@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import contextvars
 import json
 import logging
@@ -26,6 +27,7 @@ from .constants import (
     IDENTIFIER,
     IPV4_REGEX,
     IPV6_REGEX,
+    LINK_HITS_FLUSH_INTERVAL,
     MAX_EXPANSION_HOPS,
     MAX_TRACKED_LINKS,
     RATE_LIMIT,
@@ -119,18 +121,18 @@ class LinkGuardian(commands.Cog):
             tls_checks=True,
             track_links=True,
             scan_forwards=True,
-            # host -> {"count": int, "last_seen": unix ts, "flagged": bool},
-            # JSON-encoded as a single string value.  A dict default would
-            # register a Group, and storing a real dict under a value default
-            # breaks ``group.all()`` merges on older Config versions, so the
-            # payload is kept as a string and parsed in code.  Mutations are
-            # guarded with ``get_lock()`` since Config has no atomic apply.
-            link_hits="",
             # Aggregate scan counters for the ``stats`` command, JSON-encoded
-            # as a string for the same reasons as ``link_hits``.  Shape is
-            # documented in ``_default_scan_stats()``.
+            # as a string because a dict default would register a Group.
+            # Shape is documented in ``_default_scan_stats()``.
             scan_stats="",
         )
+        # Per-guild host hit maps (host -> {"count": int, "last_seen": unix
+        # ts, "flagged": bool}).  One document per guild, kept in sync through
+        # the in-memory flush buffer in ``_hits_pending`` – see
+        # ``_record_links`` / ``_flush_link_hits``.  Replaces the old whole-
+        # guild JSON-string blob that was re-parsed and rewritten on every
+        # scanned message.
+        self.config.init_custom("link_hits", 1)
 
         # Runtime state
         self._started_at = datetime.now(UTC)
@@ -138,6 +140,14 @@ class LinkGuardian(commands.Cog):
         self._http: aiohttp.ClientSession = aiohttp.ClientSession()
         # shortened URL -> (final URL, expiry)
         self._expansion_cache: Dict[str, Tuple[str, float]] = {}
+        # guild id -> host -> pending delta ({"count": int, "last_seen": ts,
+        # "flagged": bool}).  Message scans only touch this in-memory buffer;
+        # ``_hits_flush_loop`` writes it out once per guild per interval so a
+        # busy guild costs a single storage write per flush instead of one per
+        # message.  Reads merge the buffer in, so views stay current.
+        self._hits_pending: Dict[int, JSONDict] = {}
+        self._hits_buffer_lock = asyncio.Lock()
+        self._hits_flush_task: Optional[asyncio.Task] = None
 
         # domain -> True (blocked) / False (trusted); blocked wins on conflicts.
         # Domains act as wildcards: an entry also covers every subdomain below it.
@@ -194,21 +204,55 @@ class LinkGuardian(commands.Cog):
         return frozenset(domain.lower() for domain in domains)
 
     async def cog_load(self) -> None:
-        """Re-encode any legacy dict-form link stats as the JSON-string form."""
-        migrated = 0
-        for guild_id, data in (await self.config.all_guilds()).items():
-            legacy = data.get("link_hits")
-            if isinstance(legacy, dict):
-                await self.config.guild_from_id(guild_id).link_hits.set(json.dumps(legacy))
-                migrated += 1
-                log.debug("Migrated legacy link_hits payload for guild %s", guild_id)
-        if migrated:
-            log.info("Migrated legacy link_hits data for %d guilds.", migrated)
+        """Start the link-hit flush loop and migrate pre-custom-group data."""
+        self._hits_flush_task = asyncio.create_task(self._hits_flush_loop())
+        await self._migrate_legacy_link_hits()
 
     async def cog_unload(self) -> None:
-        """Close the aiohttp session when the cog is unloaded."""
+        """Stop the flush loop, persist buffered hits and close the HTTP session."""
         log.info("LinkGuardian Cog is unloading – closing HTTP session.")
+        task = self._hits_flush_task
+        self._hits_flush_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        try:
+            await self._flush_all_pending_hits()
+        except Exception:
+            log.exception("Failed to persist buffered link hits on unload.")
         await self._http.close()
+
+    async def _migrate_legacy_link_hits(self) -> None:
+        """Move the old JSON-blob ``link_hits`` guild setting into the custom group.
+
+        Earlier versions stored every guild's host counters as one JSON string
+        under the guild settings.  Hits now live per guild in the ``link_hits``
+        custom group, updated through the in-memory flush buffer.  Any guild
+        still holding the legacy key is moved over once and the old key is
+        dropped.
+        """
+        migrated = 0
+        for guild_id, data in (await self.config.all_guilds()).items():
+            if "link_hits" not in data:
+                continue
+            legacy = self._parse_link_hits(data["link_hits"])
+            if legacy:
+                group = self.config.custom("link_hits", guild_id)
+                async with group.get_lock():
+                    hits = self._parse_link_hits(await group.all())
+                    for host, entry in legacy.items():
+                        # Fresh data wins over a legacy row if both exist –
+                        # by migration time the custom group is the source of
+                        # truth.
+                        if isinstance(entry, dict) and host not in hits:
+                            hits[host] = entry
+                    await group.set(hits)
+                log.debug("Migrated legacy link_hits payload for guild %s", guild_id)
+            await self.config.guild_from_id(guild_id).clear_raw("link_hits")
+            migrated += 1
+        if migrated:
+            log.info("Migrated legacy link_hits data for %d guilds.", migrated)
 
     # ----------------------------------------------------------------
     #  Utility helpers
@@ -358,7 +402,8 @@ class LinkGuardian(commands.Cog):
         Add to the guild's aggregate scan counters.
 
         Takes only the ``scan_stats`` lock and releases it before returning,
-        so it is never nested with the ``link_hits`` lock taken elsewhere.
+        so it is never nested with the ``link_hits`` custom-group locks taken
+        by the flush and clear helpers.
         """
         value = self.config.guild(guild).scan_stats
         async with value.get_lock():
@@ -375,47 +420,125 @@ class LinkGuardian(commands.Cog):
         log.debug("Updated scan stats for guild %s: %s", guild.id, stats)
 
     async def _record_links(self, guild: discord.Guild, addresses: set[str]) -> None:
-        """Increment per-guild hit counters for every host found in a message."""
+        """Accumulate per-guild hit counters for every host found in a message.
+
+        Only the in-memory ``_hits_pending`` buffer is touched here; the
+        actual Config write happens in ``_flush_link_hits``.  This keeps link
+        tracking at zero storage writes per message regardless of how many
+        hosts appear in it.
+        """
         now = int(time.time())
-        value = self.config.guild(guild).link_hits
-        async with value.get_lock():
-            stats = self._parse_link_hits(await value())
+        async with self._hits_buffer_lock:
+            pending = self._hits_pending.setdefault(guild.id, {})
             for raw in addresses:
                 host = self._host_of(raw)
-                entry = stats.get(host)
-                if isinstance(entry, dict):
-                    entry["count"] = entry.get("count", 0) + 1
-                    entry["last_seen"] = now
-                else:
-                    stats[host] = {"count": 1, "last_seen": now}
-            if len(stats) > MAX_TRACKED_LINKS:
-                ranked = sorted(
-                    stats.items(),
-                    key=lambda kv: (kv[1].get("count", 0), kv[1].get("last_seen", 0)),
-                    reverse=True,
-                )
-                stats = dict(ranked[:MAX_TRACKED_LINKS])
-                log.debug(
-                    "Trimmed link stats for guild %s to %d hosts.", guild.id, MAX_TRACKED_LINKS
-                )
-            await value.set(json.dumps(stats))
+                entry = pending.setdefault(host, {"count": 0, "last_seen": 0})
+                entry["count"] += 1
+                entry["last_seen"] = now
         await self._bump_stats(
             guild, {"messages_scanned": 1, "links_scanned": len(addresses)}
         )
         log.debug(
-            "Recorded link hits for hosts %s in guild %s", sorted(map(self._host_of, addresses)), guild.id
+            "Buffered link hits for hosts %s in guild %s", sorted(map(self._host_of, addresses)), guild.id
         )
 
     async def _mark_flagged(self, guild: discord.Guild, link: str) -> None:
         """Remember that ``link`` tripped a bad-link verdict at least once in this guild."""
         host = self._host_of(link)
-        value = self.config.guild(guild).link_hits
-        async with value.get_lock():
-            stats = self._parse_link_hits(await value())
-            entry = stats.setdefault(host, {"count": 0, "last_seen": int(time.time())})
+        async with self._hits_buffer_lock:
+            entry = self._hits_pending.setdefault(guild.id, {}).setdefault(
+                host, {"count": 0, "last_seen": int(time.time())}
+            )
             entry["flagged"] = True
-            await value.set(json.dumps(stats))
         log.debug("Marked host %s as flagged in stats for guild %s", host, guild.id)
+
+    @staticmethod
+    def _merge_hit_deltas(hits: JSONDict, deltas: JSONDict) -> JSONDict:
+        """Apply buffered ``deltas`` onto a ``hits`` host map, in place."""
+        for host, delta in deltas.items():
+            entry = hits.get(host)
+            if not isinstance(entry, dict):
+                entry = {"count": 0, "last_seen": 0}
+            entry["count"] = entry.get("count", 0) + delta.get("count", 0)
+            entry["last_seen"] = max(entry.get("last_seen", 0), delta.get("last_seen", 0))
+            if delta.get("flagged"):
+                entry["flagged"] = True
+            hits[host] = entry
+        return hits
+
+    async def _load_link_hits(self, guild_id: int) -> JSONDict:
+        """Stored link hits for a guild merged with any not-yet-flushed buffer."""
+        group = self.config.custom("link_hits", guild_id)
+        hits = self._parse_link_hits(await group.all())
+        async with self._hits_buffer_lock:
+            pending = self._hits_pending.get(guild_id)
+            if pending:
+                hits = self._merge_hit_deltas(hits, pending)
+        return hits
+
+    async def _flush_link_hits(self, guild_id: int) -> None:
+        """Write one guild's buffered hit deltas out as a single Config update.
+
+        The whole per-guild host map is read, merged and rewritten under the
+        document's own lock, and trimmed to ``MAX_TRACKED_LINKS`` in the same
+        pass.  A failed write puts the deltas back into the buffer so the next
+        flush retries them.
+        """
+        async with self._hits_buffer_lock:
+            deltas = self._hits_pending.pop(guild_id, None)
+        if not deltas:
+            return
+        group = self.config.custom("link_hits", guild_id)
+        try:
+            async with group.get_lock():
+                hits = self._merge_hit_deltas(self._parse_link_hits(await group.all()), deltas)
+                if len(hits) > MAX_TRACKED_LINKS:
+                    ranked = sorted(
+                        hits.items(),
+                        key=lambda kv: (kv[1].get("count", 0), kv[1].get("last_seen", 0)),
+                        reverse=True,
+                    )
+                    hits = dict(ranked[:MAX_TRACKED_LINKS])
+                    log.debug(
+                        "Trimmed link stats for guild %s to %d hosts.",
+                        guild_id,
+                        MAX_TRACKED_LINKS,
+                    )
+                await group.set(hits)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception(
+                "Failed to flush link hits for guild %s – retrying next cycle.", guild_id
+            )
+            async with self._hits_buffer_lock:
+                self._merge_hit_deltas(self._hits_pending.setdefault(guild_id, {}), deltas)
+
+    async def _flush_all_pending_hits(self) -> None:
+        """Flush the buffers of every guild that currently has pending hits."""
+        async with self._hits_buffer_lock:
+            guild_ids = list(self._hits_pending)
+        for guild_id in guild_ids:
+            await self._flush_link_hits(guild_id)
+
+    async def _hits_flush_loop(self) -> None:
+        """Background task persisting buffered link hits at a fixed interval."""
+        while True:
+            await asyncio.sleep(LINK_HITS_FLUSH_INTERVAL)
+            try:
+                await self._flush_all_pending_hits()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Link hit flush cycle failed.")
+
+    async def _clear_link_hits(self, guild: discord.Guild) -> None:
+        """Drop all buffered and stored link hits for ``guild``."""
+        async with self._hits_buffer_lock:
+            self._hits_pending.pop(guild.id, None)
+        group = self.config.custom("link_hits", guild.id)
+        async with group.get_lock():
+            await group.clear()
 
     def _is_shortener(self, host: str) -> bool:
         """Return ``True`` when ``host`` is a known link-shortening domain."""
@@ -622,6 +745,9 @@ class LinkGuardian(commands.Cog):
         """Reset LinkGuardian settings to default."""
         _begin_action()
         await self.config.guild(ctx.guild).clear()
+        # Link hits live outside the guild settings document now, so the
+        # guild-wide clear above does not touch them.
+        await self._clear_link_hits(ctx.guild)
         await ctx.send("LinkGuardian settings have been reset to default.")
         log.info("LinkGuardian settings reset to default by %s in guild %s", ctx.author, ctx.guild.id)
 
@@ -643,7 +769,7 @@ class LinkGuardian(commands.Cog):
         """
         _begin_action()
         limit = max(1, min(limit, 25))
-        stats = self._parse_link_hits(await self.config.guild(ctx.guild).link_hits())
+        stats = await self._load_link_hits(ctx.guild.id)
         if not stats:
             await ctx.send("No links have been tracked yet.")
             return
@@ -673,7 +799,7 @@ class LinkGuardian(commands.Cog):
     async def linkguardian_top_clear(self, ctx: commands.Context) -> None:
         """Clear all tracked link statistics for this server."""
         _begin_action()
-        await self.config.guild(ctx.guild).link_hits.clear()
+        await self._clear_link_hits(ctx.guild)
         await ctx.send("LinkGuardian link statistics have been cleared.")
         log.info(
             "LinkGuardian link statistics cleared by %s in guild %s", ctx.author, ctx.guild.id
@@ -697,7 +823,7 @@ class LinkGuardian(commands.Cog):
             return
 
         stats = self._parse_scan_stats(raw)
-        link_hits = self._parse_link_hits(await guild_cfg.link_hits())
+        link_hits = await self._load_link_hits(ctx.guild.id)
         flagged = sum(
             1
             for entry in link_hits.values()
@@ -774,7 +900,7 @@ class LinkGuardian(commands.Cog):
         """
         _begin_action()
         limit = max(1, min(limit, 25))
-        link_hits = self._parse_link_hits(await self.config.guild(ctx.guild).link_hits())
+        link_hits = await self._load_link_hits(ctx.guild.id)
         unknown = self._unknown_seen_hosts(link_hits)
         if not unknown:
             await ctx.send("Every tracked host matches a bundled list.")
@@ -1109,7 +1235,7 @@ class LinkGuardian(commands.Cog):
         )
         embed.add_field(
             name="Tracked hosts",
-            value=str(len(self._parse_link_hits(cfg["link_hits"]))),
+            value=str(len(await self._load_link_hits(guild.id))),
             inline=False,
         )
 

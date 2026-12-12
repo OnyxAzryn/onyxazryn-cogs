@@ -29,3 +29,7 @@ X509_V_ERR_HOSTNAME_MISMATCH = 62
 # Maximum number of distinct hosts tracked per guild for the ``top`` command.
 # When exceeded, the least-hit entries are dropped.
 MAX_TRACKED_LINKS = 500
+# Seconds between background flushes of the in-memory link-hit counters to the
+# ``link_hits`` custom group.  One storage write per active guild per interval
+# instead of one per scanned message.
+LINK_HITS_FLUSH_INTERVAL = 60

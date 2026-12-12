@@ -149,7 +149,6 @@ def make_cfg(**overrides: Any) -> Dict[str, Any]:
         "tls_checks": True,
         "track_links": True,
         "scan_forwards": True,
-        "link_hits": "",
         "scan_stats": "",
     }
     cfg.update(overrides)
@@ -214,6 +213,9 @@ class FakeSession:
         if self.strict:
             raise AssertionError(f"unexpected HTTP request to {url}")
         return FakeResponse()
+
+    async def close(self) -> None:
+        pass
 
 
 def vt_attributes(
@@ -290,6 +292,23 @@ class CogTestCase(unittest.TestCase):
 
     def dump(self, key: str) -> Any:
         return self.cog.config.dump(self.guild.id, key)
+
+    # -- link-hit storage helpers ------------------------------------------
+    def preload_hits(self, hits: Dict[str, Any]) -> None:
+        """Seed the stored per-guild host map in the ``link_hits`` custom group."""
+        self.run_async(self.cog.config.custom("link_hits", self.guild.id).set(hits))
+
+    def hits_storage(self) -> Dict[str, Any]:
+        """Stored link hits for the test guild (the flush buffer excluded)."""
+        return self.cog.config.custom("link_hits", self.guild.id).peek() or {}
+
+    def flush_hits(self) -> None:
+        """Force the cog to persist its buffered hit deltas right now."""
+        self.run_async(self.cog._flush_link_hits(self.guild.id))
+
+    def pending_hits(self) -> Dict[str, Any]:
+        """The cog's still-unflushed hit buffer for the test guild."""
+        return self.cog._hits_pending.get(self.guild.id, {})
 
     # -- misc helpers -------------------------------------------------------
     @staticmethod

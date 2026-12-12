@@ -56,7 +56,7 @@ class CheckLinksGuardTests(CogTestCase):
         self.message.content = "nothing to see here"
         self.run_async(self.cog.check_links(self.message))
         self.check_address.assert_not_awaited()
-        self.assertIsNone(self.dump("link_hits"))
+        self.assertEqual(self.hits_storage(), {})
 
     def test_stops_after_budget_exhausted(self):
         self.preload(enabled=True)
@@ -81,7 +81,8 @@ class CheckLinksTrackingTests(CogTestCase):
     def test_records_hits_when_tracking_enabled(self):
         self.message.content = "http://tracked.example/a http://other.example"
         self.run_async(self.cog.check_links(self.message))
-        hits = self.parse_dump("link_hits")
+        self.flush_hits()
+        hits = self.hits_storage()
         self.assertEqual(set(hits), {"tracked.example", "other.example"})
         stats = self.parse_dump("scan_stats")
         self.assertEqual(stats["messages_scanned"], 1)
@@ -91,7 +92,8 @@ class CheckLinksTrackingTests(CogTestCase):
         self.preload(track_links=False)
         self.message.content = "http://tracked.example/a"
         self.run_async(self.cog.check_links(self.message))
-        self.assertIsNone(self.dump("link_hits"))
+        self.assertEqual(self.hits_storage(), {})
+        self.assertEqual(self.pending_hits(), {})
         self.assertIsNone(self.dump("scan_stats"))
 
 
