@@ -378,7 +378,9 @@ class CheckAddressVtTests(CogTestCase):
         call = self.bad_link.await_args
         self.assertEqual(call.args[2:5], (1, 0, 10))
         self.assertEqual(call.args[6], ["Avast"])
-        self.assertTrue(self.cog.seen_links["unknown.example"])
+        cached = self.cog._verdict_cache["https://unknown.example/mal"]
+        self.assertEqual(cached["malicious"], 1)
+        self.assertEqual(cached["suspicious"], 0)
 
     def test_clean_report_allows_and_caches_verdict(self):
         self.get_vt.return_value = vt_attributes(clean=10)
@@ -393,7 +395,9 @@ class CheckAddressVtTests(CogTestCase):
         )
         self.assertTrue(result)
         self.bad_link.assert_not_awaited()
-        self.assertFalse(self.cog.seen_links["unknown.example"])
+        cached = self.cog._verdict_cache["https://unknown.example/ok"]
+        self.assertEqual(cached["malicious"], 0)
+        self.assertEqual(cached["suspicious"], 0)
 
     def test_suspicious_at_threshold_blocks(self):
         self.get_vt.return_value = vt_attributes(suspicious=["A", "B"], clean=8)
