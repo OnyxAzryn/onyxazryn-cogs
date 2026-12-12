@@ -280,6 +280,11 @@ class CogTestCase(unittest.TestCase):
         self.bot = make_bot()
         self.cog = lg.LinkGuardian(self.bot)
         self.cog._http = FakeSession()
+        # The DNS private-address guard is stubbed as public by default to
+        # keep tests hermetic (no resolver traffic); its real behaviour is
+        # covered in test_ssrf_guard.py, and individual tests can override
+        # this attribute (e.g. side_effect) to drive the guard's branches.
+        self.cog._resolves_to_private = AsyncMock(return_value=False)
 
         self.guild = make_guild()
         self.member = make_member(self.guild)

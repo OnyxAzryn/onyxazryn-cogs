@@ -61,7 +61,7 @@ class SettingToggleCommandTests(CogTestCase):
         # method -> (config key, value after flipping the default, message fragment)
         "linkguardian_debug": ("debug", True, "debug logging is now enabled"),
         "linkguardian_dmuser": ("dmuser", False, "will not send a DM"),
-        "linkguardian_expand": ("expand_links", False, "will not expand shortened links"),
+        "linkguardian_expand": ("expand_links", False, "will not follow redirect chains"),
         "linkguardian_tls": ("tls_checks", False, "will not validate TLS certificates"),
         "linkguardian_tracking": ("track_links", False, "will not track link hits"),
         "linkguardian_forwards": ("scan_forwards", False, "will not scan links inside forwarded"),

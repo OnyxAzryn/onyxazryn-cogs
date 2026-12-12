@@ -50,7 +50,8 @@ class ParseScanStatsTests(CogTestCase):
         ):
             self.assertEqual(stats[key], 0)
         self.assertEqual(
-            stats["block_reasons"], {"denylist": 0, "tls": 0, "virustotal": 0}
+            stats["block_reasons"],
+            {"denylist": 0, "tls": 0, "virustotal": 0, "ssrf": 0},
         )
         self.assertEqual(stats["punishments"], {"ban": 0, "jail": 0, "warn": 0})
         self.assertIsInstance(stats["since"], int)

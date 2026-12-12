@@ -126,7 +126,7 @@ class CheckLinksForwardingTests(CogTestCase):
         self.bad_link.assert_not_awaited()
 
 
-class CheckLinksShortenerTests(CogTestCase):
+class CheckLinksExpansionTests(CogTestCase):
     def setUp(self):
         super().setUp()
         self.expand = mock.patch.object(
@@ -148,13 +148,48 @@ class CheckLinksShortenerTests(CogTestCase):
         args, kwargs = self.check_address.await_args
         self.assertEqual(args[2], "https://final.example/x")
 
+    def test_non_shortener_link_is_expanded(self):
+        # Open redirect: the posted host is no shortener, so its chain must
+        # still be followed or the real destination is never checked.
+        self.message.content = "http://plain-host.example/redirect?to=x"
+        self.run_async(self.cog.check_links(self.message))
+        self.expand.assert_awaited_once_with("http://plain-host.example/redirect?to=x")
+        args, _ = self.check_address.await_args
+        self.assertEqual(args[2], "https://final.example/x")
+
+    def test_allowlisted_host_is_expanded(self):
+        # Being allowlisted must not vouch for a redirect target, trusted
+        # open redirectors included.
+        self.message.content = "https://github.com/redirect?to=x"
+        self.run_async(self.cog.check_links(self.message))
+        self.expand.assert_awaited_once_with("https://github.com/redirect?to=x")
+        args, _ = self.check_address.await_args
+        self.assertEqual(args[2], "https://final.example/x")
+
+    def test_bare_ip_is_not_expanded(self):
+        self.message.content = "9.9.9.9"
+        self.run_async(self.cog.check_links(self.message))
+        self.expand.assert_not_awaited()
+        args, _ = self.check_address.await_args
+        self.assertEqual(args[2], "9.9.9.9")
+
     def test_expansion_counted_in_stats(self):
         self.message.content = "http://bit.ly/abc"
         self.run_async(self.cog.check_links(self.message))
         stats = self.parse_dump("scan_stats")
         self.assertEqual(stats["links_expanded"], 1)
 
-    def test_expansion_disabled_checks_short_url_directly(self):
+    def test_unchanged_expansion_not_counted_in_stats(self):
+        self.expand.return_value = "http://plain-host.example/page"
+        self.message.content = "http://plain-host.example/page"
+        self.run_async(self.cog.check_links(self.message))
+        self.expand.assert_awaited_once()
+        stats = self.parse_dump("scan_stats")
+        self.assertEqual(stats["links_expanded"], 0)
+        args, _ = self.check_address.await_args
+        self.assertEqual(args[2], "http://plain-host.example/page")
+
+    def test_expansion_disabled_checks_url_directly(self):
         self.preload(expand_links=False)
         self.message.content = "http://bit.ly/abc"
         self.run_async(self.cog.check_links(self.message))
@@ -171,6 +206,18 @@ class CheckLinksShortenerTests(CogTestCase):
         kwargs = self.bad_link.await_args.kwargs
         self.assertEqual(kwargs["block_reason"], "denylist")
         self.assertEqual(self.bad_link.await_args.args[5], "hld.li")
+
+    def test_denylisted_non_shortener_blocks_without_expansion(self):
+        # A denylisted host on any domain blocks before a single request, and
+        # expansion must never mask it with a clean redirect target.
+        self.message.content = "http://evil.example/landing"
+        self.run_async(self.cog.check_links(self.message))
+        self.expand.assert_not_awaited()
+        self.check_address.assert_not_awaited()
+        self.bad_link.assert_awaited_once()
+        kwargs = self.bad_link.await_args.kwargs
+        self.assertEqual(kwargs["block_reason"], "denylist")
+        self.assertEqual(self.bad_link.await_args.args[5], "evil.example")
 
 
 class CheckAddressTrustListTests(CogTestCase):

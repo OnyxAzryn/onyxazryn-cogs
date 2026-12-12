@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import contextvars
+import ipaddress
 import json
 import logging
 import re
@@ -140,7 +141,7 @@ class LinkGuardian(commands.Cog):
         self._started_at = datetime.now(UTC)
         self._rate_tracker: defaultdict[int, deque[float]] = defaultdict(deque)
         self._http: aiohttp.ClientSession = aiohttp.ClientSession()
-        # shortened URL -> (final URL, expiry)
+        # original URL -> (final URL after redirect chain, expiry)
         self._expansion_cache: Dict[str, Tuple[str, float]] = {}
         # normalized URL or IP -> last VirusTotal verdict, shaped
         # {"malicious": int, "suspicious": int, "total": int,
@@ -364,7 +365,7 @@ class LinkGuardian(commands.Cog):
             "links_expanded": 0,
             "threats_found": 0,
             "actions_taken": 0,
-            "block_reasons": {"denylist": 0, "tls": 0, "virustotal": 0},
+            "block_reasons": {"denylist": 0, "tls": 0, "virustotal": 0, "ssrf": 0},
             "punishments": {"ban": 0, "jail": 0, "warn": 0},
         }
 
@@ -558,6 +559,53 @@ class LinkGuardian(commands.Cog):
                 return True
         return False
 
+    @staticmethod
+    def _ip_is_private(address: str) -> bool:
+        """True if an IP string lies in non-global (unusable) address space.
+
+        Covers private, loopback, link-local (cloud metadata lives in
+        ``169.254.0.0/16``), reserved, multicast and unspecified ranges,
+        including IPv4-mapped IPv6 literals.  Non-IP strings return ``False``.
+        """
+        try:
+            ip = ipaddress.ip_address(address.split("%", 1)[0])
+        except ValueError:
+            return False
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        # The explicit flags cover private/loopback/link-local/reserved/
+        # multicast/unspecified space; ``not is_global`` additionally covers
+        # shared-address space such as CGNAT (100.64.0.0/10), which some
+        # Python versions classify as neither private nor reserved.
+        return (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+            or not ip.is_global
+        )
+
+    @classmethod
+    def _host_is_private(cls, host: str) -> bool:
+        """True when ``host`` is a non-global IP literal or ``localhost``."""
+        return host.lower() == "localhost" or cls._ip_is_private(host)
+
+    async def _resolves_to_private(self, host: str) -> bool:
+        """True when DNS resolves ``host`` to any non-global address.
+
+        Guards the two places the cog connects out (redirect expansion and
+        the TLS handshake) against hostnames that point at internal
+        infrastructure, e.g. a public domain whose A record is
+        ``169.254.169.254``.  A failed lookup returns ``False`` – the request
+        that follows will fail on its own.
+        """
+        try:
+            records = await asyncio.get_running_loop().getaddrinfo(host, None)
+        except (OSError, UnicodeError):
+            return False
+        return any(self._ip_is_private(record[4][0]) for record in records)
+
     def _unknown_seen_hosts(self, link_hits: JSONDict) -> List[Tuple[str, JSONDict]]:
         """
         Tracked hosts that match no allowlist, denylist or shortener entry.
@@ -601,7 +649,14 @@ class LinkGuardian(commands.Cog):
         Follow redirects manually and return the final URL.
 
         Returns ``url`` itself when expansion fails at any point, so callers
-        can still check the original address.  Results are cached per shortener.
+        can still check the original address.  Results are cached per URL.
+        Every redirect target is checked against the denylist: when a hop
+        matches, expansion stops and returns that hop, so the caller's own
+        trust-list check blocks the chain without ever fetching the blocked
+        address – a denylisted host cannot hide mid-chain behind clean ends.
+        A host that is a non-global IP literal, ``localhost`` or resolves to
+        a non-global address likewise stops the chain and is returned
+        un-fetched, so the cog never connects into private networks.
         """
         cached = self._expansion_cache.get(url)
         if cached is not None and cached[1] > time.monotonic():
@@ -610,6 +665,17 @@ class LinkGuardian(commands.Cog):
 
         current = url
         for hop in range(1, MAX_EXPANSION_HOPS + 1):
+            current_host = urllib.parse.urlparse(current).hostname
+            if current_host and (
+                self._host_is_private(current_host)
+                or await self._resolves_to_private(current_host)
+            ):
+                log.debug(
+                    "Expansion stopped at %s: host %s targets a private address.",
+                    current,
+                    current_host,
+                )
+                break
             started = time.monotonic()
             try:
                 async with self._http.get(
@@ -633,12 +699,24 @@ class LinkGuardian(commands.Cog):
                         break
                     # ``urljoin`` also resolves relative ``Location`` values.
                     candidate = urllib.parse.urljoin(current, location)
-                    if urllib.parse.urlparse(candidate).scheme not in {"http", "https"}:
+                    target = urllib.parse.urlparse(candidate)
+                    if target.scheme not in {"http", "https"}:
                         log.debug(
                             "Expansion stopped at %s: redirect target %s is not http(s).",
                             current,
                             candidate,
                         )
+                        break
+                    hop_verdict = self._lookup_trust_list(target.hostname or candidate)
+                    if hop_verdict is not None and hop_verdict[1]:
+                        log.debug(
+                            "Expansion stopped at %s: redirect target %s matches "
+                            "denylisted %s.",
+                            current,
+                            candidate,
+                            hop_verdict[0],
+                        )
+                        current = candidate
                         break
                     current = candidate
             except asyncio.TimeoutError:
@@ -894,6 +972,7 @@ class LinkGuardian(commands.Cog):
             name="Blocked by",
             value=(
                 f"Denylist: {reasons.get('denylist', 0)}\n"
+                f"SSRF guard: {reasons.get('ssrf', 0)}\n"
                 f"TLS failures: {reasons.get('tls', 0)}\n"
                 f"VirusTotal: {reasons.get('virustotal', 0)}"
             ),
@@ -1011,12 +1090,18 @@ class LinkGuardian(commands.Cog):
     @linkguardian_setgroup.command(name="expand")
     @checks.admin_or_permissions(manage_guild=True)
     async def linkguardian_expand(self, ctx: commands.Context) -> None:
-        """Enable/Disable expanding shortened links before checking them."""
+        """
+        Enable/Disable following redirect chains before checking links.
+
+        When enabled, every link is followed through its full redirect chain,
+        not just known shorteners, so an open redirect on a legitimate host
+        cannot hide the real destination.
+        """
         _begin_action()
         expand = await self._toggle_flag(ctx.guild, "expand_links")
         await ctx.send(
-            f"LinkGuardian {'will' if expand else 'will not'} expand shortened links "
-            "before checking them."
+            f"LinkGuardian {'will' if expand else 'will not'} follow redirect chains "
+            "before checking links."
         )
         log.info(
             "LinkGuardian link expansion %s by %s in guild %s",
@@ -1255,7 +1340,7 @@ class LinkGuardian(commands.Cog):
             name="DM User", value=self._status_text(cfg["dmuser"]), inline=False
         )
         embed.add_field(
-            name="Expand short links",
+            name="Follow redirect chains",
             value=self._status_text(cfg["expand_links"]),
             inline=False,
         )
@@ -1446,11 +1531,21 @@ class LinkGuardian(commands.Cog):
         first problem found, or ``None`` when the certificate is fine.
         Non-HTTPS URLs, bare IP literals and hosts that simply cannot be
         reached return ``None`` so unreachable servers are never punished for
-        connectivity problems.
+        connectivity problems.  Hosts that resolve to non-global addresses
+        also return ``None`` – the handshake must never connect into a
+        private network.
         """
         parsed = urllib.parse.urlparse(url)
         host = parsed.hostname
         if parsed.scheme != "https" or not host or _IP_REGEX.fullmatch(host):
+            return None
+
+        if await self._resolves_to_private(host):
+            log.debug(
+                "TLS check skipped for %s:%s – host resolves to a private address.",
+                host,
+                parsed.port or 443,
+            )
             return None
 
         port = parsed.port or 443
@@ -1547,37 +1642,47 @@ class LinkGuardian(commands.Cog):
         headers = {"x-apikey": api_key}
         for raw in addresses:
             via_forward = raw in forward_only
-            host = urllib.parse.urlparse(raw).hostname or raw
+            parsed = urllib.parse.urlparse(raw)
+            host = parsed.hostname or raw
 
-            # Shorteners must be unpacked before checking.  A denylisted
-            # shortener still blocks without fetching, but a trusted shortener
-            # must not vouch for whatever destination it redirects to.
-            if self._is_shortener(host):
-                log.debug("Detected URL shortener: %s (from %s)", host, raw)
-                known = self._lookup_trust_list(host)
-                if known is not None and known[1]:
-                    log.info("%s matches denylisted %s, blocking...", host, known[0])
-                    await self.handle_bad_link(
-                        guild,
-                        message,
-                        1,
-                        0,
-                        1,
-                        host,
-                        ["Denylist"],
-                        [],
-                        forwarded=via_forward,
-                        block_reason="denylist",
-                    )
-                    continue
-                if cfg["expand_links"]:
-                    expanded = await self._expand_url(raw)
+            # A denylisted host blocks before anything is fetched.  With
+            # expansion running for every link this is no longer just an
+            # optimization: the bot must never request a denylisted host,
+            # and a clean redirect target must not be able to hide a
+            # denylisted original from the post-expansion check below.
+            known = self._lookup_trust_list(host)
+            if known is not None and known[1]:
+                log.info("%s matches denylisted %s, blocking...", host, known[0])
+                await self.handle_bad_link(
+                    guild,
+                    message,
+                    1,
+                    0,
+                    1,
+                    host,
+                    ["Denylist"],
+                    [],
+                    forwarded=via_forward,
+                    block_reason="denylist",
+                )
+                continue
+
+            # Follow the redirect chain of every link, not just known
+            # shorteners: an open redirect on any legitimate host hides its
+            # destination just as well, and no host may vouch for whatever it
+            # redirects to.  Bare IPs (schemeless regex matches) have nothing
+            # to expand.
+            if not cfg["expand_links"]:
+                log.debug(
+                    "Link expansion disabled for guild %s – checking %s as-is.", guild.id, host
+                )
+            elif parsed.scheme in {"http", "https"}:
+                expanded = await self._expand_url(raw)
+                if expanded != raw:
                     await self._debug(guild, f"Expanded {raw} -> {expanded}")
                     raw = expanded
                     if cfg["track_links"]:
                         await self._bump_stats(guild, {"links_expanded": 1})
-                else:
-                    log.debug("Link expansion disabled for guild %s – checking short URL as-is.", guild.id)
 
             if not await self._check_address(
                 guild, message, raw, headers, cfg, forwarded=via_forward
@@ -1614,6 +1719,26 @@ class LinkGuardian(commands.Cog):
         """
         await self._debug(guild, f"Checking address: {raw}")
         host = urllib.parse.urlparse(raw).hostname or raw
+
+        # Non-global addresses (private, loopback, link-local …) are blocked
+        # immediately, before every other check: they must never be fetched,
+        # TLS-handshaked or sent to VirusTotal, no matter whether the address
+        # was posted directly or surfaced as an expansion result.
+        if self._host_is_private(host):
+            log.info("%s is a private/non-global address, blocking...", host)
+            await self.handle_bad_link(
+                guild,
+                message,
+                1,
+                0,
+                1,
+                host,
+                ["SSRF guard"],
+                [],
+                forwarded=forwarded,
+                block_reason="ssrf",
+            )
+            return True
 
         # Allow/deny list hit – no API request needed.
         known = self._lookup_trust_list(host)

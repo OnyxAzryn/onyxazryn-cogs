@@ -1,10 +1,12 @@
-"""Tests for shortened-URL expansion (redirect following, cache, failures)."""
+"""Tests for redirect-chain expansion (redirect following, denylist hops, cache, failures)."""
 
 from __future__ import annotations
 
 import asyncio
 import time
 import unittest
+from unittest import mock
+
 import linkguardian.linkguardian as lg
 from tests.helpers import CogTestCase, FakeResponse, FakeSession
 
@@ -30,6 +32,87 @@ class ExpandUrlTests(CogTestCase):
             "https://b.example/1",
             "https://c.example/2",
         ])
+
+    def test_denylisted_hop_stops_chain_and_is_returned(self):
+        # The denylisted hop must be returned as the final URL (so the caller
+        # blocks on it) and must never itself be requested.
+        self.cog._http = FakeSession(
+            [FakeResponse(302, location="https://evil.example/landing")], strict=True
+        )
+        result = self.run_async(self.cog._expand_url("https://plain-host.example/r"))
+        self.assertEqual(result, "https://evil.example/landing")
+        self.assertEqual(
+            [url for url, _ in self.cog._http.calls], ["https://plain-host.example/r"]
+        )
+
+    def test_denylisted_hop_deep_in_chain_stops_expansion(self):
+        self.cog._http = FakeSession(
+            [
+                FakeResponse(302, location="https://b.example/1"),
+                FakeResponse(302, location="https://ads.evil.example/2"),
+            ],
+            strict=True,
+        )
+        result = self.run_async(self.cog._expand_url("https://plain-host.example/r"))
+        self.assertEqual(result, "https://ads.evil.example/2")
+        self.assertEqual(
+            [url for url, _ in self.cog._http.calls],
+            ["https://plain-host.example/r", "https://b.example/1"],
+        )
+
+    def test_private_literal_original_is_never_fetched(self):
+        self.cog._http = FakeSession([], strict=True)
+        result = self.run_async(self.cog._expand_url("http://192.168.1.1/admin"))
+        self.assertEqual(result, "http://192.168.1.1/admin")
+        self.assertEqual(self.cog._http.calls, [])
+
+    def test_private_ip_hop_stops_before_being_fetched(self):
+        # Cloud metadata endpoint as redirect target: returned as the final
+        # URL (so the caller blocks on it) but never requested.
+        self.cog._http = FakeSession(
+            [FakeResponse(302, location="http://169.254.169.254/latest/meta-data/")],
+            strict=True,
+        )
+        result = self.run_async(self.cog._expand_url("https://plain-host.example/r"))
+        self.assertEqual(result, "http://169.254.169.254/latest/meta-data/")
+        self.assertEqual(
+            [url for url, _ in self.cog._http.calls], ["https://plain-host.example/r"]
+        )
+
+    def test_localhost_hop_stops_before_being_fetched(self):
+        self.cog._http = FakeSession(
+            [FakeResponse(302, location="http://localhost:8080/admin")], strict=True
+        )
+        result = self.run_async(self.cog._expand_url("https://plain-host.example/r"))
+        self.assertEqual(result, "http://localhost:8080/admin")
+        self.assertEqual(
+            [url for url, _ in self.cog._http.calls], ["https://plain-host.example/r"]
+        )
+
+    def test_hop_resolving_to_private_stops_before_being_fetched(self):
+        # Public names whose records point at internal space: original
+        # resolves public (False), the next hop resolves private (True).
+        self.cog._resolves_to_private = mock.AsyncMock(side_effect=[False, True])
+        self.cog._http = FakeSession(
+            [FakeResponse(302, location="https://internal.example/x")], strict=True
+        )
+        result = self.run_async(self.cog._expand_url("https://plain-host.example/r"))
+        self.assertEqual(result, "https://internal.example/x")
+        self.assertEqual(
+            [url for url, _ in self.cog._http.calls], ["https://plain-host.example/r"]
+        )
+
+    def test_allowlisted_hop_does_not_stop_chain(self):
+        # A trusted intermediate host must not vouch for its redirect target.
+        self.cog._http = FakeSession(
+            [
+                FakeResponse(302, location="https://github.com/next"),
+                FakeResponse(302, location="https://final.example/d"),
+                FakeResponse(200),
+            ]
+        )
+        result = self.run_async(self.cog._expand_url("https://plain-host.example/r"))
+        self.assertEqual(result, "https://final.example/d")
 
     def test_relative_location_resolved(self):
         self.cog._http = FakeSession(

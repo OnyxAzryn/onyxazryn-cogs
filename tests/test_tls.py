@@ -68,6 +68,16 @@ class CheckTlsCertificateTests(CogTestCase):
     def test_ip_literal_skipped(self):
         self.assertIsNone(self.run_async(self.cog._check_tls_certificate("https://8.8.8.8/x")))
 
+    def test_host_resolving_to_private_is_skipped_without_connecting(self):
+        self.cog._resolves_to_private = mock.AsyncMock(return_value=True)
+        opener = mock.AsyncMock()
+        with mock.patch.object(lg.asyncio, "open_connection", opener):
+            result = self.run_async(
+                self.cog._check_tls_certificate("https://internal.example/")
+            )
+        self.assertIsNone(result)
+        opener.assert_not_awaited()
+
     def test_verification_failure_classified(self):
         opener = mock.AsyncMock(side_effect=ssl_error("certificate has expired", 10))
         with mock.patch.object(lg.asyncio, "open_connection", opener):
