@@ -19,6 +19,15 @@ VIRUS_TOTAL_API = "https://www.virustotal.com/api/v3"
 # lookup is retried up to VT_SCAN_MAX_ATTEMPTS times, spaced apart.
 VT_SCAN_MAX_ATTEMPTS = 3
 VT_SCAN_RETRY_DELAY = 5  # Seconds to wait between retries.
+# Seconds a VirusTotal verdict stays cached, keyed per URL.  Keying per host
+# would let one clean scan vouch for every other path on the same host
+# (shared hosting, user-content domains), so a TTL-bounded per-URL cache is
+# the poisonability tradeoff: re-verified once the verdict goes stale.
+VERDICT_TTL = 900
+# Upper bound on cached verdicts.  Expired entries are pruned first, then the
+# entry expiring soonest, so a unique-URL flood cannot grow the cache without
+# bound.
+VERDICT_CACHE_MAX = 4096
 IDENTIFIER = 923480957876572539
 TLS_CHECK_TIMEOUT = 5  # Seconds allowed for a TLS handshake during certificate validation.
 # OpenSSL X509 verification error codes (X509_STORE_CTX_get_error), surfaced through

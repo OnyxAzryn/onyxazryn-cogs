@@ -35,6 +35,8 @@ from .constants import (
     TIME_WINDOW,
     TLS_CHECK_TIMEOUT,
     URL_REGEX,
+    VERDICT_CACHE_MAX,
+    VERDICT_TTL,
     VIRUS_TOTAL_API,
     VT_SCAN_MAX_ATTEMPTS,
     VT_SCAN_RETRY_DELAY,
@@ -140,6 +142,14 @@ class LinkGuardian(commands.Cog):
         self._http: aiohttp.ClientSession = aiohttp.ClientSession()
         # shortened URL -> (final URL, expiry)
         self._expansion_cache: Dict[str, Tuple[str, float]] = {}
+        # normalized URL or IP -> last VirusTotal verdict, shaped
+        # {"malicious": int, "suspicious": int, "total": int,
+        #  "malicious_engines": List[str], "suspicious_engines": List[str],
+        #  "expires": float}.  Keyed per URL with a TTL – never per host – so
+        # one clean scan cannot vouch for other paths on the same host.  The
+        # raw engine counts are cached, not a verdict bool, because the
+        # block threshold is per-guild policy applied at lookup time.
+        self._verdict_cache: Dict[str, JSONDict] = {}
         # guild id -> host -> pending delta ({"count": int, "last_seen": ts,
         # "flagged": bool}).  Message scans only touch this in-memory buffer;
         # ``_hits_flush_loop`` writes it out once per guild per interval so a
@@ -674,6 +684,37 @@ class LinkGuardian(commands.Cog):
             if verdict is not None:
                 return entry, verdict
         return None
+
+    def _get_cached_verdict(self, key: str) -> Optional[JSONDict]:
+        """Return the cached VirusTotal verdict for ``key``, or ``None``.
+
+        Entries past their TTL are dropped on access so stale verdicts never
+        short-circuit a fresh check.
+        """
+        entry = self._verdict_cache.get(key)
+        if entry is None:
+            return None
+        if entry["expires"] <= time.monotonic():
+            del self._verdict_cache[key]
+            return None
+        return entry
+
+    def _store_cached_verdict(self, key: str, verdict: JSONDict) -> None:
+        """Cache a VirusTotal verdict for one URL/IP under a TTL.
+
+        The cache is keyed per URL (never per host) and size-capped: expired
+        entries are pruned on overflow first, then the entry expiring soonest,
+        so unique-URL floods cannot grow it without bound.
+        """
+        now = time.monotonic()
+        if len(self._verdict_cache) >= VERDICT_CACHE_MAX:
+            for stale in [k for k, v in self._verdict_cache.items() if v["expires"] <= now]:
+                del self._verdict_cache[stale]
+            while len(self._verdict_cache) >= VERDICT_CACHE_MAX:
+                oldest = min(self._verdict_cache, key=lambda k: self._verdict_cache[k]["expires"])
+                del self._verdict_cache[oldest]
+        verdict["expires"] = now + VERDICT_TTL
+        self._verdict_cache[key] = verdict
 
     async def _log_to_modlog(
         self,
@@ -1561,6 +1602,10 @@ class LinkGuardian(commands.Cog):
         """
         Run trust-list and VirusTotal checks for a single URL or IP.
 
+        A repeat of an address already scanned within ``VERDICT_TTL`` is
+        answered from the per-URL verdict cache; the cache is never keyed per
+        host, so a clean URL cannot vouch for its neighbours.
+
         ``forwarded`` marks the address as arriving only through a forwarded
         message snapshot, which is noted on any resulting report.
 
@@ -1592,6 +1637,49 @@ class LinkGuardian(commands.Cog):
                 log.info("%s matches allowlisted %s, allowing...", host, matched_entry)
             return True
 
+        # Per-URL verdict cache – consulted after the trust lists so admin
+        # entries always win.  Keyed per URL, not per host: a clean scan of
+        # one path must never vouch for a different URL on the same host.
+        if _IP_REGEX.fullmatch(host):
+            scan_type = "ip"
+            cache_key = host
+        else:
+            scan_type = "url"
+            # VirusTotal normalizes URLs by dropping the fragment before
+            # computing the object ID, so key the cache the same way.
+            cache_key = urllib.parse.urldefrag(raw)[0]
+            log.debug("Normalized URL for VirusTotal lookup: %s", cache_key)
+
+        cached = self._get_cached_verdict(cache_key)
+        if cached is not None:
+            malicious, suspicious = cached["malicious"], cached["suspicious"]
+            total_scanners = cached["total"]
+            # The cached counts are objective; the block threshold is
+            # per-guild policy, so the verdict is re-derived per lookup.
+            is_bad = malicious >= 1 or suspicious >= cfg["threshold"]
+            log.info(
+                "%s hit the verdict cache (malicious=%s, suspicious=%s of %s scanners) – %s...",
+                host,
+                malicious,
+                suspicious,
+                total_scanners,
+                "blocking" if is_bad else "allowing",
+            )
+            await self._debug(guild, f"Cached verdict for {cache_key}: {cached}")
+            if is_bad:
+                await self.handle_bad_link(
+                    guild,
+                    message,
+                    malicious,
+                    suspicious,
+                    total_scanners,
+                    raw,
+                    list(cached["malicious_engines"]),
+                    list(cached["suspicious_engines"]),
+                    forwarded=forwarded,
+                )
+            return True
+
         # TLS validation runs before VirusTotal so a broken certificate blocks
         # without consuming the guild's limited request budget.
         if cfg["tls_checks"]:
@@ -1620,17 +1708,12 @@ class LinkGuardian(commands.Cog):
             )
             return False
 
-        if _IP_REGEX.fullmatch(host):
-            scan_type = "ip"
+        if scan_type == "ip":
             vt_url = f"{VIRUS_TOTAL_API}/ip_addresses/{host}"
         else:
-            scan_type = "url"
-            # VirusTotal normalizes URLs by dropping the fragment before computing
-            # the object ID, so encode the fragment-less URL or the lookup 404s.
-            # The API also expects a base64-url-safe representation without padding.
-            clean = urllib.parse.urldefrag(raw)[0]
-            log.debug("Normalized URL for VirusTotal lookup: %s", clean)
-            encoded = base64.urlsafe_b64encode(clean.encode()).decode().rstrip("=")
+            # The API expects a base64-url-safe representation of the
+            # fragment-less URL (``cache_key``) without padding.
+            encoded = base64.urlsafe_b64encode(cache_key.encode()).decode().rstrip("=")
             vt_url = f"{VIRUS_TOTAL_API}/urls/{encoded}"
 
         await self._debug(guild, f"VirusTotal request URL: {vt_url} (type={scan_type})")
@@ -1666,7 +1749,19 @@ class LinkGuardian(commands.Cog):
         else:
             log.info("%s passed all checks, allowing...", host)
 
-        self.seen_links[host] = is_bad
+        # Cache the raw counts per URL (never per host) so repeat lookups of
+        # this exact address skip the metered request, while a different URL
+        # on the same host still gets its own scan.
+        self._store_cached_verdict(
+            cache_key,
+            {
+                "malicious": malicious,
+                "suspicious": suspicious,
+                "total": total_scanners,
+                "malicious_engines": malicious_engines,
+                "suspicious_engines": suspicious_engines,
+            },
+        )
         return True
 
     # ----------------------------------------------------------------
