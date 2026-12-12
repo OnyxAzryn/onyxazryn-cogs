@@ -3,16 +3,37 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Dict
 
 import discord
 from redbot.core import checks, commands
 
 from .commands_config import ConfigCommandsMixin
+from .constants import BLOCKLIST_SOURCES, JSONDict
 from .logging_setup import _begin_action, log
 
 
 class StatsCommandsMixin:
     """Commands exposing tracked link hits and aggregate scan statistics."""
+
+    def _lists_updated_text(self, blocklist_meta: Dict[str, JSONDict]) -> str:
+        """One line per list showing when it was last refreshed.
+
+        Denylist lines carry the last successful fetch time recorded by the
+        refresh loop; a source that has never been fetched falls back to its
+        bundled seed note.  The allowlist is bundled and manually curated, so
+        its bundled file's modification time is shown instead.
+        """
+        updated = self._allowlist_bundled_updated()
+        allow = f"Allowlist: <t:{int(updated)}:R> (bundled)" if updated else "Allowlist: bundled"
+        lines = [allow]
+        for name in BLOCKLIST_SOURCES:
+            fetched_at = blocklist_meta.get(name, {}).get("fetched_at")
+            if isinstance(fetched_at, (int, float)):
+                lines.append(f"`{name}`: <t:{int(fetched_at)}:R>")
+            else:
+                lines.append(f"`{name}`: never fetched (bundled seed)")
+        return "\n".join(lines)
 
     @ConfigCommandsMixin.linkguardian.group(name="top", invoke_without_command=True)
     @checks.admin_or_permissions(manage_guild=True)
@@ -129,6 +150,11 @@ class StatsCommandsMixin:
             name="Loaded lists",
             value=(f"Allowlist: {self._allow_count}\n" f"Denylist: {self._deny_count}"),
             inline=True,
+        )
+        embed.add_field(
+            name="Lists updated",
+            value=self._lists_updated_text(await self._get_blocklist_meta()),
+            inline=False,
         )
         embed.add_field(name="Uptime", value=self._uptime_text(), inline=True)
         embed.add_field(

@@ -252,6 +252,25 @@ class StatsCommandTests(CogTestCase):
         self.assertIn("TLS failures: 1", blocked_by)
         self.assertIn("VirusTotal: 1", blocked_by)
 
+    def test_lists_updated_field(self):
+        self.preload(scan_stats=json.dumps({"messages_scanned": 1, "links_scanned": 1}))
+        self.preload_global(
+            blocklists_meta=json.dumps(
+                {
+                    "hosts.txt": {"fetched_at": 1700000000, "entries": 4},
+                    "tif.txt": {"error": "ValueError: boom"},
+                }
+            )
+        )
+        self.run_async(self.cog.linkguardian_stats(self.ctx))
+        embed = self.sent_embed(self.ctx.send)
+        value = self.field(embed, "Lists updated")
+        self.assertIn("`hosts.txt`: <t:1700000000:R>", value)
+        self.assertIn("`tif.txt`: never fetched (bundled seed)", value)
+        self.assertIn("`ultimate.txt`: never fetched (bundled seed)", value)
+        self.assertIn("`ips.txt`: never fetched (bundled seed)", value)
+        self.assertIn("Allowlist: <t:", value)
+
     def test_unknown_lists_only_off_list_hosts(self):
         self.preload_hits(
             {

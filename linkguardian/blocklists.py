@@ -72,6 +72,19 @@ class BlocklistsMixin:
     async def _save_blocklist_meta(self, meta: Dict[str, JSONDict]) -> None:
         await self.config.blocklists_meta.set(json.dumps(meta))
 
+    def _allowlist_bundled_updated(self) -> Optional[float]:
+        """Unix mtime of the bundled allowlist file, or ``None`` if unreadable.
+
+        The allowlist is never refreshed from the network, so the bundled
+        file's modification time (updated on ``cog update``) is the only
+        local signal of how current it is.
+        """
+        try:
+            path = data_manager.bundled_data_path(self) / "trusted_domains.json"
+            return path.stat().st_mtime
+        except OSError:
+            return None
+
     async def _blocklist_refresh_seconds(self) -> int:
         """The configured refresh interval, clamped to a sane floor."""
         interval = await self.config.blocklist_refresh_interval()
