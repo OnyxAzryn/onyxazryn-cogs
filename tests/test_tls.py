@@ -8,6 +8,11 @@ import unittest
 from unittest import mock
 
 import linkguardian.linkguardian as lg
+from linkguardian.constants import (
+    X509_V_ERR_CERT_HAS_EXPIRED,
+    X509_V_ERR_CERT_NOT_YET_VALID,
+    X509_V_ERR_HOSTNAME_MISMATCH,
+)
 from tests.helpers import CogTestCase
 
 
@@ -23,7 +28,7 @@ class ClassifyTlsErrorTests(unittest.TestCase):
 
     def test_expired_by_code(self):
         self.assertEqual(
-            self._classify(ssl_error("whatever", lg.X509_V_ERR_CERT_HAS_EXPIRED)),
+            self._classify(ssl_error("whatever", X509_V_ERR_CERT_HAS_EXPIRED)),
             "certificate expired",
         )
 
@@ -32,7 +37,7 @@ class ClassifyTlsErrorTests(unittest.TestCase):
 
     def test_not_yet_valid(self):
         self.assertEqual(
-            self._classify(ssl_error("nope", lg.X509_V_ERR_CERT_NOT_YET_VALID)),
+            self._classify(ssl_error("nope", X509_V_ERR_CERT_NOT_YET_VALID)),
             "certificate not yet valid",
         )
 
@@ -44,7 +49,7 @@ class ClassifyTlsErrorTests(unittest.TestCase):
 
     def test_hostname_mismatch_by_code(self):
         self.assertEqual(
-            self._classify(ssl_error("nope", lg.X509_V_ERR_HOSTNAME_MISMATCH)),
+            self._classify(ssl_error("nope", X509_V_ERR_HOSTNAME_MISMATCH)),
             "certificate hostname mismatch",
         )
 
@@ -71,7 +76,7 @@ class CheckTlsCertificateTests(CogTestCase):
     def test_host_resolving_to_private_is_skipped_without_connecting(self):
         self.cog._resolves_to_private = mock.AsyncMock(return_value=True)
         opener = mock.AsyncMock()
-        with mock.patch.object(lg.asyncio, "open_connection", opener):
+        with mock.patch.object(asyncio, "open_connection", opener):
             result = self.run_async(
                 self.cog._check_tls_certificate("https://internal.example/")
             )
@@ -80,7 +85,7 @@ class CheckTlsCertificateTests(CogTestCase):
 
     def test_verification_failure_classified(self):
         opener = mock.AsyncMock(side_effect=ssl_error("certificate has expired", 10))
-        with mock.patch.object(lg.asyncio, "open_connection", opener):
+        with mock.patch.object(asyncio, "open_connection", opener):
             result = self.run_async(self.cog._check_tls_certificate("https://bad.example/"))
         self.assertEqual(result, "certificate expired")
 
@@ -94,19 +99,19 @@ class CheckTlsCertificateTests(CogTestCase):
 
         opener = mock.AsyncMock()
         with (
-            mock.patch.object(lg.asyncio, "open_connection", opener),
-            mock.patch.object(lg.asyncio, "wait_for", fake_wait_for),
+            mock.patch.object(asyncio, "open_connection", opener),
+            mock.patch.object(asyncio, "wait_for", fake_wait_for),
         ):
             self.assertIsNone(self.run_async(self.cog._check_tls_certificate("https://slow.example/")))
 
     def test_plain_ssl_error_skipped(self):
         opener = mock.AsyncMock(side_effect=ssl.SSLError("handshake failure"))
-        with mock.patch.object(lg.asyncio, "open_connection", opener):
+        with mock.patch.object(asyncio, "open_connection", opener):
             self.assertIsNone(self.run_async(self.cog._check_tls_certificate("https://no-ssl.example/")))
 
     def test_os_error_skipped(self):
         opener = mock.AsyncMock(side_effect=OSError("connection refused"))
-        with mock.patch.object(lg.asyncio, "open_connection", opener):
+        with mock.patch.object(asyncio, "open_connection", opener):
             self.assertIsNone(self.run_async(self.cog._check_tls_certificate("https://down.example/")))
 
     def test_success_closes_connection(self):
@@ -119,7 +124,7 @@ class CheckTlsCertificateTests(CogTestCase):
         writer.wait_closed = mock.AsyncMock()
         opener = mock.AsyncMock(return_value=(mock.MagicMock(), writer))
 
-        with mock.patch.object(lg.asyncio, "open_connection", opener):
+        with mock.patch.object(asyncio, "open_connection", opener):
             result = self.run_async(self.cog._check_tls_certificate("https://good.example:8443/"))
 
         self.assertIsNone(result)
@@ -134,7 +139,7 @@ class CheckTlsCertificateTests(CogTestCase):
         writer.get_extra_info.return_value = None
         writer.wait_closed = mock.AsyncMock()
         opener = mock.AsyncMock(return_value=(mock.MagicMock(), writer))
-        with mock.patch.object(lg.asyncio, "open_connection", opener):
+        with mock.patch.object(asyncio, "open_connection", opener):
             self.run_async(self.cog._check_tls_certificate("https://good.example/"))
         args, _ = opener.await_args
         self.assertEqual(args, ("good.example", 443))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import unittest
 from unittest import mock
@@ -72,7 +73,7 @@ class ResolvesToPrivateTests(CogTestCase):
         del self.cog._resolves_to_private
         loop = mock.MagicMock()
         loop.getaddrinfo = mock.AsyncMock(return_value=records)
-        return mock.patch.object(lg.asyncio, "get_running_loop", return_value=loop)
+        return mock.patch.object(asyncio, "get_running_loop", return_value=loop)
 
     def test_all_public_records_not_private(self):
         records = [
@@ -98,7 +99,7 @@ class ResolvesToPrivateTests(CogTestCase):
         del self.cog._resolves_to_private
         loop = mock.MagicMock()
         loop.getaddrinfo = mock.AsyncMock(side_effect=socket.gaierror("no answer"))
-        with mock.patch.object(lg.asyncio, "get_running_loop", return_value=loop):
+        with mock.patch.object(asyncio, "get_running_loop", return_value=loop):
             self.assertFalse(
                 self.run_async(self.cog._resolves_to_private("broken.example"))
             )

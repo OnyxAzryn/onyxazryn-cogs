@@ -6,7 +6,8 @@ import json
 import unittest
 from unittest import mock
 
-import linkguardian.linkguardian as lg
+import linkguardian.stats as lg_stats
+from linkguardian.constants import RATE_LIMIT, TIME_WINDOW
 from tests.helpers import CogTestCase
 
 
@@ -84,7 +85,7 @@ class RecordLinksTests(CogTestCase):
                 "warm.example": {"count": 4, "last_seen": 2},
             }
         )
-        with mock.patch.object(lg, "MAX_TRACKED_LINKS", 2):
+        with mock.patch.object(lg_stats, "MAX_TRACKED_LINKS", 2):
             self.run_async(self.cog._record_links(self.guild, {"cold.example"}))
             self.flush_hits()
 
@@ -98,7 +99,7 @@ class RecordLinksTests(CogTestCase):
                 "weak.example": {"count": 0, "last_seen": 1},
             }
         )
-        with mock.patch.object(lg, "MAX_TRACKED_LINKS", 2):
+        with mock.patch.object(lg_stats, "MAX_TRACKED_LINKS", 2):
             # "new.example" joins with count 1, outranking "weak.example".
             self.run_async(self.cog._record_links(self.guild, {"new.example"}))
             self.flush_hits()
@@ -128,22 +129,22 @@ class RateLimiterTests(CogTestCase):
     def test_window_allows_up_to_limit_then_blocks(self):
         self.patch_time()
         results = [self.run_async(self.cog._rate_limited(self.guild)) for _ in range(5)]
-        self.assertEqual(results[: lg.RATE_LIMIT], [False] * lg.RATE_LIMIT)
-        self.assertTrue(results[lg.RATE_LIMIT])
+        self.assertEqual(results[: RATE_LIMIT], [False] * RATE_LIMIT)
+        self.assertTrue(results[RATE_LIMIT])
 
     def test_window_slides(self):
         clock = self.patch_time()
-        for _ in range(lg.RATE_LIMIT):
+        for _ in range(RATE_LIMIT):
             self.run_async(self.cog._rate_limited(self.guild))
         self.assertTrue(self.run_async(self.cog._rate_limited(self.guild)))
 
-        clock.advance(lg.TIME_WINDOW + 1)
+        clock.advance(TIME_WINDOW + 1)
         self.assertFalse(self.run_async(self.cog._rate_limited(self.guild)))
         self.assertEqual(len(self.cog._rate_tracker[self.guild.id]), 1)
 
     def test_guilds_tracked_independently(self):
         self.patch_time()
-        for _ in range(lg.RATE_LIMIT):
+        for _ in range(RATE_LIMIT):
             self.run_async(self.cog._rate_limited(self.guild))
         other = type("G", (), {"id": 555})()
         self.assertFalse(self.run_async(self.cog._rate_limited(other)))

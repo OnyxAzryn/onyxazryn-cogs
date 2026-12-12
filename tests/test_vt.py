@@ -6,7 +6,11 @@ import asyncio
 import unittest
 from unittest import mock
 
+import aiohttp
+
 import linkguardian.linkguardian as lg
+import linkguardian.virustotal as lg_vt
+from linkguardian.constants import VIRUS_TOTAL_API, VT_SCAN_MAX_ATTEMPTS
 from tests.helpers import CogTestCase, FakeResponse, FakeSession, vt_attributes, vt_payload
 
 
@@ -37,9 +41,10 @@ class GetVtAttributesTests(CogTestCase):
         self.headers = {"x-apikey": "k"}
         self.url = "https://vt.test/whatever"
         self.submit_url = "https://cold.test/page"
-        # Keep 404/submit waits instant.
-        retry_patcher = mock.patch.object(lg, "VT_SCAN_RETRY_DELAY", 0)
-        submit_patcher = mock.patch.object(lg, "VT_SCAN_SUBMIT_WAIT", 0)
+        # Keep 404/submit waits instant.  These constants live in the
+        # ``virustotal`` module where ``_get_vt_attributes`` reads them.
+        retry_patcher = mock.patch.object(lg_vt, "VT_SCAN_RETRY_DELAY", 0)
+        submit_patcher = mock.patch.object(lg_vt, "VT_SCAN_SUBMIT_WAIT", 0)
         retry_patcher.start()
         submit_patcher.start()
         self.addCleanup(retry_patcher.stop)
@@ -80,7 +85,7 @@ class GetVtAttributesTests(CogTestCase):
         )
         self.assertEqual(result, attributes)
         urls = [url for url, _ in self.cog._http.calls]
-        self.assertEqual(urls[1], f"{lg.VIRUS_TOTAL_API}/urls")
+        self.assertEqual(urls[1], f"{VIRUS_TOTAL_API}/urls")
         post_kwargs = self.cog._http.calls[1][1]
         self.assertEqual(post_kwargs["data"], {"url": self.submit_url})
         self.assertEqual(post_kwargs["headers"], self.headers)
@@ -116,13 +121,13 @@ class GetVtAttributesTests(CogTestCase):
         )
         self.assertEqual(result, attributes)
         # One submission plus the (bounded) report checks.
-        self.assertEqual(len(self.cog._http.calls), lg.VT_SCAN_MAX_ATTEMPTS + 1)
+        self.assertEqual(len(self.cog._http.calls), VT_SCAN_MAX_ATTEMPTS + 1)
 
     def test_engines_never_populate_exhausts_checks(self):
         self.cog._http = FakeSession(
             [FakeResponse(404, reason="Not Found"), FakeResponse(200, json_data={"data": {}})]
             + [FakeResponse(200, json_data=vt_payload(vt_attributes()))]
-            * (lg.VT_SCAN_MAX_ATTEMPTS - 1)
+            * (VT_SCAN_MAX_ATTEMPTS - 1)
         )
         result = self.run_async(
             self.cog._get_vt_attributes(
@@ -130,7 +135,7 @@ class GetVtAttributesTests(CogTestCase):
             )
         )
         self.assertIsNone(result)
-        self.assertEqual(len(self.cog._http.calls), lg.VT_SCAN_MAX_ATTEMPTS + 1)
+        self.assertEqual(len(self.cog._http.calls), VT_SCAN_MAX_ATTEMPTS + 1)
 
     def test_404_abandons_when_rate_limited(self):
         self.cog._http = FakeSession([FakeResponse(404, reason="Not Found")])
@@ -159,7 +164,7 @@ class GetVtAttributesTests(CogTestCase):
         self.assertEqual(len(self.cog._http.calls), 1)
 
     def test_client_error_returns_none(self):
-        self.cog._http = FakeSession([lg.aiohttp.ClientError("boom")])
+        self.cog._http = FakeSession([aiohttp.ClientError("boom")])
         result = self.run_async(self.cog._get_vt_attributes(self.guild, self.url, self.headers))
         self.assertIsNone(result)
         self.assertEqual(len(self.cog._http.calls), 1)

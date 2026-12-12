@@ -6,7 +6,7 @@ import base64
 import unittest
 from unittest import mock
 
-import linkguardian.linkguardian as lg
+from linkguardian.constants import VIRUS_TOTAL_API
 from tests.helpers import (
     CogTestCase,
     make_cfg,
@@ -343,7 +343,7 @@ class CheckAddressVtTests(CogTestCase):
         expected_id = base64.urlsafe_b64encode(
             b"https://unknown.example/page"
         ).decode().rstrip("=")
-        self.assertEqual(requested_url, f"{lg.VIRUS_TOTAL_API}/urls/{expected_id}")
+        self.assertEqual(requested_url, f"{VIRUS_TOTAL_API}/urls/{expected_id}")
 
     def test_ip_lookup_uses_ip_endpoint(self):
         self.run_async(
@@ -352,7 +352,7 @@ class CheckAddressVtTests(CogTestCase):
             )
         )
         requested_url = self.get_vt.await_args.args[1]
-        self.assertEqual(requested_url, f"{lg.VIRUS_TOTAL_API}/ip_addresses/9.9.9.9")
+        self.assertEqual(requested_url, f"{VIRUS_TOTAL_API}/ip_addresses/9.9.9.9")
 
     def test_malicious_report_blocks_and_caches_verdict(self):
         self.get_vt.return_value = vt_attributes(malicious=["Avast"], clean=9)

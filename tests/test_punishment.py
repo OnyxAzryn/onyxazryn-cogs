@@ -6,7 +6,8 @@ import unittest
 from unittest import mock
 
 import discord
-import linkguardian.linkguardian as lg
+from redbot.core import modlog
+
 from tests.helpers import CogTestCase, make_cfg, make_role
 
 
@@ -17,7 +18,7 @@ class HandleBadLinkTests(CogTestCase):
             self.cog, "_apply_punishment", mock.AsyncMock()
         ).start()
         self.modlog = mock.AsyncMock()
-        mock.patch.object(lg.modlog, "create_case", self.modlog).start()
+        mock.patch.object(modlog, "create_case", self.modlog).start()
         self.addCleanup(mock.patch.stopall)
         self.preload()
 
@@ -123,7 +124,7 @@ class ApplyPunishmentBanTests(CogTestCase):
     def setUp(self):
         super().setUp()
         self.modlog = mock.AsyncMock()
-        mock.patch.object(lg.modlog, "create_case", self.modlog).start()
+        mock.patch.object(modlog, "create_case", self.modlog).start()
         self.addCleanup(mock.patch.stopall)
 
     def test_ban_flow(self):
@@ -151,7 +152,7 @@ class ApplyPunishmentJailTests(CogTestCase):
     def setUp(self):
         super().setUp()
         self.modlog = mock.AsyncMock()
-        mock.patch.object(lg.modlog, "create_case", self.modlog).start()
+        mock.patch.object(modlog, "create_case", self.modlog).start()
         self.addCleanup(mock.patch.stopall)
 
     def test_roles_swapped_for_jail_role(self):
@@ -187,7 +188,7 @@ class ApplyPunishmentWarnTests(CogTestCase):
     def setUp(self):
         super().setUp()
         self.modlog = mock.AsyncMock()
-        mock.patch.object(lg.modlog, "create_case", self.modlog).start()
+        mock.patch.object(modlog, "create_case", self.modlog).start()
         self.addCleanup(mock.patch.stopall)
 
     def test_warn_only_deletes_message(self):
@@ -246,7 +247,7 @@ class LogToModlogTests(CogTestCase):
     def setUp(self):
         super().setUp()
         self.modlog = mock.AsyncMock()
-        mock.patch.object(lg.modlog, "create_case", self.modlog).start()
+        mock.patch.object(modlog, "create_case", self.modlog).start()
         self.addCleanup(mock.patch.stopall)
 
     def test_case_created_and_embed_sent(self):

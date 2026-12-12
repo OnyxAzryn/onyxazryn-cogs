@@ -6,6 +6,7 @@ import asyncio
 import json
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,8 @@ from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
 
 import tests  # noqa: F401  (installs the dependency stubs first)
+from redbot.core import data_manager
+
 import linkguardian.linkguardian as lg
 
 # ---------------------------------------------------------------------------
@@ -274,7 +277,7 @@ class CogTestCase(unittest.TestCase):
         write_data_files(self.data_dir)
 
         patcher = mock.patch.object(
-            lg.data_manager, "bundled_data_path", lambda cog: self.data_dir
+            data_manager, "bundled_data_path", lambda cog: self.data_dir
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -324,8 +327,8 @@ class CogTestCase(unittest.TestCase):
 
     def patch_time(self) -> FakeTime:
         clock = FakeTime()
-        time_patcher = mock.patch.object(lg.time, "time", clock.time)
-        monotonic_patcher = mock.patch.object(lg.time, "monotonic", clock.monotonic)
+        time_patcher = mock.patch.object(time, "time", clock.time)
+        monotonic_patcher = mock.patch.object(time, "monotonic", clock.monotonic)
         time_patcher.start()
         monotonic_patcher.start()
         self.addCleanup(time_patcher.stop)

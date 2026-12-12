@@ -7,7 +7,9 @@ import time
 import unittest
 from unittest import mock
 
-import linkguardian.linkguardian as lg
+import aiohttp
+
+from linkguardian.constants import BROWSER_UA, EXPANSION_TIMEOUT, MAX_EXPANSION_HOPS
 from tests.helpers import CogTestCase, FakeResponse, FakeSession
 
 
@@ -134,19 +136,19 @@ class ExpandUrlTests(CogTestCase):
     def test_stops_at_max_hops(self):
         responses = [
             FakeResponse(302, location=f"https://hop{i}.example/")
-            for i in range(lg.MAX_EXPANSION_HOPS)
+            for i in range(MAX_EXPANSION_HOPS)
         ]
         self.cog._http = FakeSession(responses)
         result = self.run_async(self.cog._expand_url("http://bit.ly/abc"))
         self.assertEqual(
-            len(self.cog._http.calls), lg.MAX_EXPANSION_HOPS
+            len(self.cog._http.calls), MAX_EXPANSION_HOPS
         )
         self.assertEqual(
-            result, f"https://hop{lg.MAX_EXPANSION_HOPS - 1}.example/"
+            result, f"https://hop{MAX_EXPANSION_HOPS - 1}.example/"
         )
 
     def test_client_error_returns_original(self):
-        self.cog._http = FakeSession([lg.aiohttp.ClientError("boom")])
+        self.cog._http = FakeSession([aiohttp.ClientError("boom")])
         result = self.run_async(self.cog._expand_url("http://bit.ly/abc"))
         self.assertEqual(result, "http://bit.ly/abc")
 
@@ -180,8 +182,8 @@ class ExpandUrlTests(CogTestCase):
         self.run_async(self.cog._expand_url("https://plain.example/page"))
         _, kwargs = self.cog._http.calls[0]
         self.assertFalse(kwargs["allow_redirects"])
-        self.assertEqual(kwargs["headers"]["User-Agent"], lg.BROWSER_UA)
-        self.assertEqual(kwargs["timeout"].total, lg.EXPANSION_TIMEOUT)
+        self.assertEqual(kwargs["headers"]["User-Agent"], BROWSER_UA)
+        self.assertEqual(kwargs["timeout"].total, EXPANSION_TIMEOUT)
 
 
 if __name__ == "__main__":
