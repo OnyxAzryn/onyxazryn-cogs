@@ -189,14 +189,6 @@ class CheckLinksExpansionTests(CogTestCase):
         args, _ = self.check_address.await_args
         self.assertEqual(args[2], "http://plain-host.example/page")
 
-    def test_expansion_disabled_checks_url_directly(self):
-        self.preload(expand_links=False)
-        self.message.content = "http://bit.ly/abc"
-        self.run_async(self.cog.check_links(self.message))
-        self.expand.assert_not_awaited()
-        args, _ = self.check_address.await_args
-        self.assertEqual(args[2], "http://bit.ly/abc")
-
     def test_denylisted_shortener_blocks_without_expansion(self):
         self.message.content = "http://hld.li/abc"
         self.run_async(self.cog.check_links(self.message))

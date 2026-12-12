@@ -61,7 +61,6 @@ class SettingToggleCommandTests(CogTestCase):
         # method -> (config key, value after flipping the default, message fragment)
         "linkguardian_debug": ("debug", True, "debug logging is now enabled"),
         "linkguardian_dmuser": ("dmuser", False, "will not send a DM"),
-        "linkguardian_expand": ("expand_links", False, "will not follow redirect chains"),
         "linkguardian_tls": ("tls_checks", False, "will not validate TLS certificates"),
         "linkguardian_tracking": ("track_links", False, "will not track link hits"),
         "linkguardian_forwards": ("scan_forwards", False, "will not scan links inside forwarded"),
@@ -263,9 +262,10 @@ class StatsCommandTests(CogTestCase):
         )
         self.run_async(self.cog.linkguardian_stats_unknown(self.ctx))
         embed = self.sent_embed(self.ctx.send)
-        self.assertEqual(embed.title, "Seen off-list hosts (1)")
+        self.assertEqual(embed.title, "Seen off-list hosts (2)")
+        self.assertIn("bit.ly", embed.description)
         self.assertIn("random.example.org", embed.description)
-        self.assertNotIn("bit.ly", embed.description)
+        self.assertNotIn("`example.com`", embed.description)
 
     def test_unknown_all_known(self):
         self.preload_hits({"example.com": {"count": 1, "last_seen": 1}})
@@ -350,36 +350,6 @@ class ListenerTests(CogTestCase):
 
 
 class LifecycleTests(CogTestCase):
-    def test_migrates_legacy_dict_link_hits(self):
-        legacy = {"evil.example": {"count": 1, "last_seen": 5}}
-        self.preload(link_hits=legacy)
-        self.run_async(self.cog._migrate_legacy_link_hits())
-        self.assertEqual(self.hits_storage(), legacy)
-        self.assertIsNone(self.dump("link_hits"))
-
-    def test_migrates_legacy_json_string_link_hits(self):
-        legacy = {"evil.example": {"count": 3, "last_seen": 5}}
-        self.preload(link_hits=json.dumps(legacy))
-        self.run_async(self.cog._migrate_legacy_link_hits())
-        self.assertEqual(self.hits_storage(), legacy)
-        self.assertIsNone(self.dump("link_hits"))
-
-    def test_migration_keeps_fresh_custom_entries(self):
-        self.preload_hits({"x.example": {"count": 9, "last_seen": 9}})
-        self.preload(
-            link_hits={"x.example": {"count": 1}, "y.example": {"count": 2, "last_seen": 1}}
-        )
-        self.run_async(self.cog._migrate_legacy_link_hits())
-        hits = self.hits_storage()
-        self.assertEqual(hits["x.example"]["count"], 9)
-        self.assertEqual(hits["y.example"]["count"], 2)
-
-    def test_migration_drops_malformed_legacy_value(self):
-        self.preload(link_hits="not json")
-        self.run_async(self.cog._migrate_legacy_link_hits())
-        self.assertIsNone(self.dump("link_hits"))
-        self.assertEqual(self.hits_storage(), {})
-
     def test_cog_load_schedules_flush_loop(self):
         async def scenario():
             await self.cog.cog_load()
@@ -407,7 +377,6 @@ class ConstructorTests(CogTestCase):
     def test_loaded_lists(self):
         self.assertEqual(self.cog._allow_count, 3)
         self.assertEqual(self.cog._deny_count, 7)
-        self.assertEqual(len(self.cog._shortener_domains), 3)
         self.assertTrue(self.cog.seen_links["evil.example"])
         self.assertFalse(self.cog.seen_links["example.com"])
 

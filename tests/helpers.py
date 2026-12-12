@@ -27,10 +27,9 @@ BLOCKED_DOMAINS = [
     "ads.evil.example",
     "tif.example",
     "ultimate.example",
-    "hld.li",  # also a shortener – tests denylisted-shortener handling
+    "hld.li",
 ]
 BLOCKED_IPS = ["1.2.3.4"]
-SHORTENER_DOMAINS = ["bit.ly", "tinyurl.com", "hld.li"]
 
 
 def write_data_files(directory: Path) -> None:
@@ -50,9 +49,6 @@ def write_data_files(directory: Path) -> None:
     (directory / "tif.txt").write_text("0.0.0.0 tif.example\n", encoding="utf-8")
     (directory / "ultimate.txt").write_text("0.0.0.0 ultimate.example\n", encoding="utf-8")
     (directory / "ips.txt").write_text("0.0.0.0 1.2.3.4\n", encoding="utf-8")
-    (directory / "url_shorteners.txt").write_text(
-        "bit.ly\ntinyurl.com\nhld.li\n# comment\n", encoding="utf-8"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +141,6 @@ def make_cfg(**overrides: Any) -> Dict[str, Any]:
         "debug": False,
         "dmuser": True,
         "modlog_channel": None,
-        "expand_links": True,
         "tls_checks": True,
         "track_links": True,
         "scan_forwards": True,
@@ -192,10 +187,11 @@ class FakeResponse:
 
 
 class FakeSession:
-    """Stand-in for ``aiohttp.ClientSession.get`` used by expansion/VT code.
+    """Stand-in for the ``aiohttp.ClientSession`` used by expansion/VT code.
 
     ``responses`` items are either ``FakeResponse`` instances (returned per
-    ``get`` call) or exception instances (raised by the ``get`` call itself).
+    ``get``/``post`` call, in call order) or exception instances (raised by
+    the call itself).
     """
 
     def __init__(self, responses: Optional[List[Any]] = None, strict: bool = False):
@@ -204,6 +200,12 @@ class FakeSession:
         self.strict = strict
 
     def get(self, url: str, **kwargs: Any):
+        return self._request("GET", url, kwargs)
+
+    def post(self, url: str, **kwargs: Any):
+        return self._request("POST", url, kwargs)
+
+    def _request(self, method: str, url: str, kwargs: Any):
         self.calls.append((url, kwargs))
         if self.responses:
             item = self.responses.pop(0)
@@ -211,7 +213,7 @@ class FakeSession:
                 raise item
             return item
         if self.strict:
-            raise AssertionError(f"unexpected HTTP request to {url}")
+            raise AssertionError(f"unexpected HTTP {method} to {url}")
         return FakeResponse()
 
     async def close(self) -> None:

@@ -15,10 +15,16 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 )
 VIRUS_TOTAL_API = "https://www.virustotal.com/api/v3"
-# A 404 on a URL/IP lookup means the scan has not finished yet, so the
-# lookup is retried up to VT_SCAN_MAX_ATTEMPTS times, spaced apart.
-VT_SCAN_MAX_ATTEMPTS = 3
-VT_SCAN_RETRY_DELAY = 5  # Seconds to wait between retries.
+# A 404 on a URL/IP lookup – or a 200 whose engines have not run yet – means
+# no verdict exists.  The report is never re-fetched blindly: for URLs a
+# fresh scan is submitted (POST /urls) and the report is first re-checked
+# after VT_SCAN_SUBMIT_WAIT seconds; further checks spaced
+# VT_SCAN_RETRY_DELAY apart, up to VT_SCAN_MAX_ATTEMPTS in total, only happen
+# while that submitted scan is still in flight.  The API has no submission
+# endpoint for IPs, so a 404 on an IP fails immediately instead of retrying.
+VT_SCAN_MAX_ATTEMPTS = 3  # Maximum report checks per lookup (first GET included).
+VT_SCAN_RETRY_DELAY = 5  # Seconds between checks of a still-pending submitted scan.
+VT_SCAN_SUBMIT_WAIT = 10  # Seconds between submitting a scan and fetching its report.
 # Seconds a VirusTotal verdict stays cached, keyed per URL.  Keying per host
 # would let one clean scan vouch for every other path on the same host
 # (shared hosting, user-content domains), so a TTL-bounded per-URL cache is

@@ -41,6 +41,7 @@ from .constants import (
     VIRUS_TOTAL_API,
     VT_SCAN_MAX_ATTEMPTS,
     VT_SCAN_RETRY_DELAY,
+    VT_SCAN_SUBMIT_WAIT,
     X509_V_ERR_CERT_HAS_EXPIRED,
     X509_V_ERR_CERT_NOT_YET_VALID,
     X509_V_ERR_HOSTNAME_MISMATCH,
@@ -1318,18 +1319,64 @@ class LinkGuardian(commands.Cog):
     # ----------------------------------------------------------------
     #  Core link-checking logic
     # ----------------------------------------------------------------
+    async def _submit_vt_scan(self, url: str, headers: Dict[str, str]) -> bool:
+        """Ask VirusTotal to scan ``url``; True when the submission was accepted."""
+        started = time.monotonic()
+        try:
+            async with self._http.post(
+                f"{VIRUS_TOTAL_API}/urls",
+                data={"url": url},
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                log.debug(
+                    "VirusTotal submission response: POST /urls (%s) -> %s %s (%.2fs)",
+                    url,
+                    resp.status,
+                    resp.reason or "",
+                    time.monotonic() - started,
+                )
+                if resp.status in {200, 201}:
+                    log.debug("Submitted %s for a fresh VirusTotal scan.", url)
+                    return True
+                log.error(
+                    "VirusTotal scan submission failed with status %s (url=%s)",
+                    resp.status,
+                    url,
+                )
+        except asyncio.TimeoutError:
+            log.error("VirusTotal scan submission timed out after 10s (url=%s).", url)
+        except aiohttp.ClientError as exc:
+            log.error(
+                "VirusTotal scan submission error (url=%s): %s: %s",
+                url,
+                type(exc).__name__,
+                exc,
+            )
+        return False
+
     async def _get_vt_attributes(
-        self, guild: discord.Guild, url: str, headers: Dict[str, str]
+        self,
+        guild: discord.Guild,
+        url: str,
+        headers: Dict[str, str],
+        submit_url: Optional[str] = None,
     ) -> Optional[JSONDict]:
         """
         Fetch the VirusTotal ``attributes`` object for a URL/IP; ``None`` on failure.
 
-        A 404 means the report is not available yet because the scan has not
-        completed, so the lookup is retried up to ``VT_SCAN_MAX_ATTEMPTS``
-        times with ``VT_SCAN_RETRY_DELAY`` seconds between attempts.  Each
-        retry still consumes the guild's shared request budget.
+        A 404, or a report whose engines have not run yet, means no verdict
+        exists.  It is never re-fetched blindly: when ``submit_url`` is given
+        a fresh scan is submitted and the report is re-checked after
+        ``VT_SCAN_SUBMIT_WAIT`` seconds; further checks spaced
+        ``VT_SCAN_RETRY_DELAY`` apart (up to ``VT_SCAN_MAX_ATTEMPTS`` in
+        total) only happen while that submitted scan is still producing
+        results.  A lookup with no submission made – an IP, or a rejected
+        submission – fails immediately instead of burning the guild's shared
+        request budget on retries that cannot yield a report.
         """
         timeout = aiohttp.ClientTimeout(total=10)
+        submitted = False
         for attempt in range(1, VT_SCAN_MAX_ATTEMPTS + 1):
             started = time.monotonic()
             try:
@@ -1351,14 +1398,35 @@ class LinkGuardian(commands.Cog):
                                 "VirusTotal response was not valid JSON (url=%s): %s", url, exc
                             )
                             return None
-                        log.debug(
-                            "VirusTotal report received for %s (attempt %d/%d).",
-                            url,
-                            attempt,
-                            VT_SCAN_MAX_ATTEMPTS,
-                        )
-                        return data.get("data", {}).get("attributes", {})
-                    if resp.status != 404 or attempt == VT_SCAN_MAX_ATTEMPTS:
+                        attributes = data.get("data", {}).get("attributes", {})
+                        if not attributes.get("last_analysis_results"):
+                            # A freshly submitted scan surfaces as a report
+                            # whose engines have not run yet; treat it like a
+                            # 404 so a pending scan is never read as clean.
+                            if attempt == VT_SCAN_MAX_ATTEMPTS:
+                                log.error(
+                                    "VirusTotal report for %s still had no analysis "
+                                    "results after %s attempts.",
+                                    url,
+                                    attempt,
+                                )
+                                return None
+                            log.debug(
+                                "VirusTotal report for %s exists but its engines have "
+                                "not run yet (attempt %d/%d).",
+                                url,
+                                attempt,
+                                VT_SCAN_MAX_ATTEMPTS,
+                            )
+                        else:
+                            log.debug(
+                                "VirusTotal report received for %s (attempt %d/%d).",
+                                url,
+                                attempt,
+                                VT_SCAN_MAX_ATTEMPTS,
+                            )
+                            return attributes
+                    elif resp.status != 404 or attempt == VT_SCAN_MAX_ATTEMPTS:
                         log.error(
                             "VirusTotal request failed with status %s "
                             "(url=%s, attempts=%s)",
@@ -1386,6 +1454,36 @@ class LinkGuardian(commands.Cog):
                 )
                 return None
 
+            # Not ready.  Only a submission can turn a 404 into a report, so
+            # never re-fetch blindly: submit once (URLs only) and check again
+            # after the scan has had time to run, or – when this lookup
+            # already submitted one – give that in-flight scan another check.
+            # Anything else ends here, before burning more of the guild's
+            # request budget on retries that cannot yield a report.
+            wait = VT_SCAN_RETRY_DELAY
+            if not submitted:
+                if submit_url is None:
+                    log.debug(
+                        "Giving up on %s: no scan was submitted, so further "
+                        "lookups would only return the same missing report.",
+                        url,
+                    )
+                    return None
+                if await self._rate_limited(guild):
+                    log.warning(
+                        "API rate limit exceeded for guild %s – abandoning VT scan submission.",
+                        guild.id,
+                    )
+                    return None
+                if not await self._submit_vt_scan(submit_url, headers):
+                    log.debug(
+                        "Giving up on %s: the scan submission was rejected, so the "
+                        "report will not appear on its own.",
+                        url,
+                    )
+                    return None
+                submitted = True
+                wait = VT_SCAN_SUBMIT_WAIT
             if await self._rate_limited(guild):
                 log.warning(
                     "API rate limit exceeded for guild %s – abandoning VT retry.", guild.id
@@ -1393,10 +1491,10 @@ class LinkGuardian(commands.Cog):
                 return None
             await self._debug(
                 guild,
-                f"VirusTotal report not ready (404) – retry {attempt + 1}/"
-                f"{VT_SCAN_MAX_ATTEMPTS} in {VT_SCAN_RETRY_DELAY}s",
+                f"VirusTotal report not ready – re-check {attempt + 1}/"
+                f"{VT_SCAN_MAX_ATTEMPTS} in {wait}s",
             )
-            await asyncio.sleep(VT_SCAN_RETRY_DELAY)
+            await asyncio.sleep(wait)
         return None
 
     @staticmethod
@@ -1729,6 +1827,7 @@ class LinkGuardian(commands.Cog):
             )
             return False
 
+        submit_url = None
         if scan_type == "ip":
             vt_url = f"{VIRUS_TOTAL_API}/ip_addresses/{host}"
         else:
@@ -1736,9 +1835,12 @@ class LinkGuardian(commands.Cog):
             # fragment-less URL (``cache_key``) without padding.
             encoded = base64.urlsafe_b64encode(cache_key.encode()).decode().rstrip("=")
             vt_url = f"{VIRUS_TOTAL_API}/urls/{encoded}"
+            # The API has no submission endpoint for IPs, so only URLs can be
+            # submitted for a fresh scan when no report exists yet.
+            submit_url = cache_key
 
         await self._debug(guild, f"VirusTotal request URL: {vt_url} (type={scan_type})")
-        attributes = await self._get_vt_attributes(guild, vt_url, headers)
+        attributes = await self._get_vt_attributes(guild, vt_url, headers, submit_url=submit_url)
         if attributes is None:
             return True
 

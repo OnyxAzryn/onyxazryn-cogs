@@ -1,4 +1,4 @@
-"""Tests for address extraction, trust-list lookups and shortener detection."""
+"""Tests for address extraction and trust-list lookups."""
 
 from __future__ import annotations
 
@@ -124,34 +124,22 @@ class LookupTrustListTests(CogTestCase):
         self.assertIsNone(self.cog._lookup_trust_list("example.com.evil.org"))
 
 
-class ShortenerTests(CogTestCase):
-    def test_exact_shortener(self):
-        self.assertTrue(self.cog._is_shortener("bit.ly"))
-
-    def test_subdomain_of_shortener(self):
-        self.assertTrue(self.cog._is_shortener("m.bit.ly"))
-
-    def test_non_shortener(self):
-        self.assertFalse(self.cog._is_shortener("example.com"))
-
-    def test_shortener_name_as_subdomain_label(self):
-        self.assertFalse(self.cog._is_shortener("bit.ly.evil.example"))
-
-    def test_case_insensitive(self):
-        self.assertTrue(self.cog._is_shortener("BIT.LY"))
-
-
 class UnknownSeenHostsTests(CogTestCase):
     def test_filters_and_sorts(self):
         link_hits = {
             "example.com": {"count": 9, "last_seen": 3},  # trusted
             "1.2.3.4": {"count": 8, "last_seen": 4},  # blocked
-            "bit.ly": {"count": 7, "last_seen": 5},  # shortener
+            "bit.ly": {"count": 7, "last_seen": 5},
             "random.example.org": {"count": 3, "last_seen": 2},
             "foo.example.io": {"count": 6, "last_seen": 1},
         }
         unknown = self.cog._unknown_seen_hosts(link_hits)
-        self.assertEqual([host for host, _ in unknown], ["foo.example.io", "random.example.org"])
+        # Shorteners carry no special status; they are judged like any other
+        # off-list host, ranked most-hit first.
+        self.assertEqual(
+            [host for host, _ in unknown],
+            ["bit.ly", "foo.example.io", "random.example.org"],
+        )
 
     def test_non_dict_entry_coerced(self):
         unknown = self.cog._unknown_seen_hosts({"odd.example": "not-a-dict"})

@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import unittest
 
-from linkguardian.utils import read_domain_list_file, read_hosts_file_domains
+from linkguardian.utils import read_hosts_file_domains
 
 
 class ReadHostsFileDomainsTests(unittest.TestCase):
@@ -30,27 +30,6 @@ class ReadHostsFileDomainsTests(unittest.TestCase):
 
     def test_empty_file(self):
         self.assertEqual(read_hosts_file_domains(io.StringIO("")), [])
-
-
-class ReadDomainListFileTests(unittest.TestCase):
-    def test_reads_domains_one_per_line(self):
-        f = io.StringIO("bit.ly\ntinyurl.com\n")
-        self.assertEqual(read_domain_list_file(f), ["bit.ly", "tinyurl.com"])
-
-    def test_skips_comments_and_blanks(self):
-        f = io.StringIO("# list\n\nbit.ly\n\n")
-        self.assertEqual(read_domain_list_file(f), ["bit.ly"])
-
-    def test_strips_inline_comment(self):
-        f = io.StringIO("bit.ly # known shortener\n")
-        self.assertEqual(read_domain_list_file(f), ["bit.ly"])
-
-    def test_keeps_domain_before_inline_comment(self):
-        f = io.StringIO("# comment only\nevil.example # note\n")
-        self.assertEqual(read_domain_list_file(f), ["evil.example"])
-
-    def test_empty_file(self):
-        self.assertEqual(read_domain_list_file(io.StringIO("")), [])
 
 
 if __name__ == "__main__":

@@ -167,7 +167,7 @@ class CheckLinksNeverFetchesPrivateTests(CogTestCase):
             self.cog, "handle_bad_link", mock.AsyncMock()
         ).start()
         self.addCleanup(mock.patch.stopall)
-        self.preload(enabled=True)  # expand_links defaults to True
+        self.preload(enabled=True)  # every http(s) link gets expanded
 
     def test_private_metadata_link_blocked_without_http_request(self):
         self.message.content = "http://169.254.169.254/latest/meta-data/"

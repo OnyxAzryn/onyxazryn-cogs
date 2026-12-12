@@ -12,32 +12,6 @@ from tests.helpers import CogTestCase
 UTC_ZERO = datetime(2024, 1, 1, tzinfo=UTC)
 
 
-class ParseLinkHitsTests(unittest.TestCase):
-    _parse = staticmethod(lg.LinkGuardian._parse_link_hits)
-
-    def test_none_returns_empty(self):
-        self.assertEqual(self._parse(None), {})
-
-    def test_empty_string_returns_empty(self):
-        self.assertEqual(self._parse(""), {})
-
-    def test_invalid_json_returns_empty(self):
-        self.assertEqual(self._parse("not json"), {})
-
-    def test_json_list_returns_empty(self):
-        self.assertEqual(self._parse('["a", "b"]'), {})
-
-    def test_json_dict_returns_content(self):
-        raw = json.dumps({"evil.example": {"count": 3, "last_seen": 42}})
-        self.assertEqual(self._parse(raw), {"evil.example": {"count": 3, "last_seen": 42}})
-
-    def test_dict_input_returns_copy(self):
-        original = {"a.example": {"count": 1}}
-        parsed = self._parse(original)
-        parsed["b.example"] = {"count": 2}
-        self.assertNotIn("b.example", original)
-
-
 class ParseScanStatsTests(CogTestCase):
     def test_empty_gives_defaults(self):
         stats = self.cog._parse_scan_stats("")
